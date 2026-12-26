@@ -1,2670 +1,1071 @@
 (() => {
   "use strict";
 
-  const PREFS_FILENAME = "vplayer_prefs.json";
-  const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ogv", ".ts", ".m2ts"]);
-  const SUB_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa", ".sub"]);
-  const SPEED_STEPS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+  const PREFS_FILE = "vplayer_prefs.json";
+  const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ogv"]);
+  const SUB_EXTS = new Set([".srt", ".vtt", ".ass", ".ssa"]);
+  const $ = (id) => document.getElementById(id);
 
-  const FONT_FAMILIES = {
-    sans: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    rounded: '"Nunito", "Quicksand", "Segoe UI", system-ui, sans-serif',
-    serif: 'Georgia, "Times New Roman", serif',
-    mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-  };
-
-  const POSTER_GRADIENTS = [
-    "linear-gradient(135deg, #2b2d5c 0%, #5b3b8c 100%)",
-    "linear-gradient(135deg, #1b3a4b 0%, #065a60 100%)",
-    "linear-gradient(135deg, #4a1942 0%, #893168 100%)",
-    "linear-gradient(135deg, #1d3557 0%, #457b9d 100%)",
-    "linear-gradient(135deg, #3a2618 0%, #7f4f24 100%)",
-    "linear-gradient(135deg, #22333b 0%, #5e503f 100%)",
-    "linear-gradient(135deg, #2d1e2f 0%, #6c2d2c 100%)",
-  ];
-
-  // ---------- Global State ----------
+  // App state
   const state = {
-    section: "tv", // "tv" | "movies"
-    view: "grid", // "grid" | "show-detail" | "player"
-    searchQuery: "",
-    selectedShowKey: null,
-    selectedSeasonNum: null,
-
-    // Browser-dropped / picked roots
-    browserRoots: [], // [{ rootId, rootName, dirHandle, entries, needsPermission }]
-    fileAccessMap: new Map(), // fileId -> { fileHandle, fileObj, rootId }
-    dirHandleCache: new Map(), // `${rootId}::${relDir}` -> FileSystemDirectoryHandle
-    browserOverrides: new Map(), // `${rootId}/${relPath}` -> "tv" | "movie"
-
-    // Organized libraries
-    browserLibrary: { tv_shows: [], movies: [] },
-    diskLibrary: { tv_shows: [], movies: [], linked_roots: [], disk_prefs: {}, cached_prefs: {} },
-    mergedLibrary: { tv_shows: [], movies: [] },
-
-    // Preferences keyed by show.key (or movie.prefsKey)
-    prefsByKey: new Map(),
-    explicitDiskDirs: new Map(), // key -> disk path bound via Python picker
-    cueCache: new Map(), // subId -> { cues, format }
-
-    // Active Player State
-    currentMedia: null, // { type: "episode"|"movie", showKey, prefsKey, item, show, prevEp, nextEp }
-    activeTrackId: "", // "" = off, or subtitle id / "custom"
-    activeCues: [],
-    currentObjectUrl: null,
-    speedIndex: 2,
-    controlsHideTimer: null,
-    rafId: null,
-    lastCueRenderSig: "",
-    lastProgressSaveTs: 0,
-    upNextTimer: null,
-    upNextSeconds: 5,
+    tab: "tv",             // "tv" | "movies"
+    view: "grid",          // "grid" | "show" | "player"
+    showKey: null,
+    seasonNum: null,
+    browserRoots: [],      // [{ rootId, rootName, kind, dirHandle, fileHandles, entries, needsPermission, snapshotOnly }]
+    files: new Map(),      // fileId -> { fileHandle, fileObj, rootId, relPath, needsPermission, snapshotOnly }
+    overrides: new Map(),  // `${rootId}/${relPath}` -> "tv" | "movie"
+    explicitDirs: new Map(),
+    diskLib: { tv_shows: [], movies: [], linked_folders: [], disk_prefs: {}, cached_prefs: {} },
+    browserLib: { tv_shows: [], movies: [] },
+    shows: [],
+    movies: [],
+    prefs: new Map(),      // key -> prefs object
+    playing: null,         // { type, key, item, show, prevEp, nextEp }
+    videoUrl: null,
+    subUrl: null,
+    customSub: null,       // { name, base64 }
     dragDepth: 0,
-    rootCounter: 0,
-    customSubTrack: null, // { id, label, cues }
   };
 
-  // ---------- DOM References ----------
-  const el = {
-    navTv: document.getElementById("nav-tv"),
-    navMovies: document.getElementById("nav-movies"),
-    badgeTv: document.getElementById("badge-tv"),
-    badgeMovies: document.getElementById("badge-movies"),
-    btnBackToGrid: document.getElementById("btn-back-to-grid"),
-    pageTitle: document.getElementById("page-title"),
-    pageMeta: document.getElementById("page-meta"),
-    searchInput: document.getElementById("search-input"),
+  // ---------- Small Helpers ----------
+  const extOf = (name) => (name.includes(".") ? "." + name.split(".").pop().toLowerCase() : "");
+  const fmtSize = (b) => (!b ? "" : b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
 
-    emptyState: document.getElementById("empty-state"),
-    viewTvGrid: document.getElementById("view-tv-grid"),
-    tvGrid: document.getElementById("tv-grid"),
-    viewTvDetail: document.getElementById("view-tv-detail"),
-    showHeaderCard: document.getElementById("show-header-card"),
-    seasonTabs: document.getElementById("season-tabs"),
-    episodeList: document.getElementById("episode-list"),
-    viewMoviesGrid: document.getElementById("view-movies-grid"),
-    moviesGrid: document.getElementById("movies-grid"),
-    viewPlayer: document.getElementById("view-player"),
-    playerLayout: document.getElementById("player-layout"),
-
-    btnPickBrowserFolder: document.getElementById("btn-pick-browser-folder"),
-    btnOpenLinkModal: document.getElementById("btn-open-link-modal"),
-    btnPickFiles: document.getElementById("btn-pick-files"),
-    heroPickFolder: document.getElementById("hero-pick-folder"),
-    heroLinkPath: document.getElementById("hero-link-path"),
-    inputFolder: document.getElementById("input-folder"),
-    inputFiles: document.getElementById("input-files"),
-    inputExtSub: document.getElementById("input-ext-sub"),
-    linkedFoldersList: document.getElementById("linked-folders-list"),
-    btnReconnectAll: document.getElementById("btn-reconnect-all"),
-    btnClearDropped: document.getElementById("btn-clear-dropped"),
-
-    videoContainer: document.getElementById("video-container"),
-    video: document.getElementById("video-element"),
-    subtitleLayerTop: document.getElementById("subtitle-layer-top"),
-    subtitleLayerBottom: document.getElementById("subtitle-layer-bottom"),
-    videoErrorOverlay: document.getElementById("video-error-overlay"),
-    videoErrorMsg: document.getElementById("video-error-msg"),
-    btnErrorBack: document.getElementById("btn-error-back"),
-    upNextOverlay: document.getElementById("up-next-overlay"),
-    upNextCountdown: document.getElementById("up-next-countdown"),
-    upNextTitle: document.getElementById("up-next-title"),
-    btnUpNextPlay: document.getElementById("btn-up-next-play"),
-    btnUpNextCancel: document.getElementById("btn-up-next-cancel"),
-    centerFeedback: document.getElementById("center-feedback"),
-
-    seekBar: document.getElementById("seek-bar"),
-    seekTooltip: document.getElementById("seek-tooltip"),
-    ctrlPlay: document.getElementById("ctrl-play"),
-    ctrlPrev: document.getElementById("ctrl-prev"),
-    ctrlNext: document.getElementById("ctrl-next"),
-    ctrlRew: document.getElementById("ctrl-rew"),
-    ctrlFwd: document.getElementById("ctrl-fwd"),
-    ctrlMute: document.getElementById("ctrl-mute"),
-    ctrlVolume: document.getElementById("ctrl-volume"),
-    timeReadout: document.getElementById("time-readout"),
-    ctrlSpeed: document.getElementById("ctrl-speed"),
-    ctrlSubsToggle: document.getElementById("ctrl-subs-toggle"),
-    ctrlSubsDrawer: document.getElementById("ctrl-subs-drawer"),
-    ctrlPip: document.getElementById("ctrl-pip"),
-    ctrlFullscreen: document.getElementById("ctrl-fullscreen"),
-
-    npKicker: document.getElementById("np-kicker"),
-    npTitle: document.getElementById("np-title"),
-    btnToggleSubPanel: document.getElementById("btn-toggle-sub-panel"),
-    btnNpPrev: document.getElementById("btn-np-prev"),
-    btnNpNext: document.getElementById("btn-np-next"),
-
-    prefsPanel: document.getElementById("prefs-panel"),
-    prefsPanelTitle: document.getElementById("prefs-panel-title"),
-    prefsScopeBadge: document.getElementById("prefs-scope-badge"),
-    btnClosePrefs: document.getElementById("btn-close-prefs"),
-    subTrackSelect: document.getElementById("sub-track-select"),
-    btnLoadExtSub: document.getElementById("btn-load-ext-sub"),
-    prefSubEnabled: document.getElementById("pref-sub-enabled"),
-    prefSubLang: document.getElementById("pref-sub-lang"),
-    prefSubDelayVal: document.getElementById("pref-sub-delay-val"),
-    prefFontSize: document.getElementById("pref-font-size"),
-    prefFontSizeVal: document.getElementById("pref-font-size-val"),
-    prefFontFamily: document.getElementById("pref-font-family"),
-    prefColorSwatches: document.getElementById("pref-color-swatches"),
-    prefBgStyle: document.getElementById("pref-bg-style"),
-    prefEdgeStyle: document.getElementById("pref-edge-style"),
-    prefBottomOffset: document.getElementById("pref-bottom-offset"),
-    prefBottomOffsetVal: document.getElementById("pref-bottom-offset-val"),
-    prefAutoSave: document.getElementById("pref-auto-save"),
-    btnSavePrefsFolder: document.getElementById("btn-save-prefs-folder"),
-    prefsFallbackActions: document.getElementById("prefs-fallback-actions"),
-    btnBindShowFolder: document.getElementById("btn-bind-show-folder"),
-    btnDownloadPrefs: document.getElementById("btn-download-prefs"),
-    prefsSaveStatus: document.getElementById("prefs-save-status"),
-
-    dragOverlay: document.getElementById("drag-overlay"),
-    linkModal: document.getElementById("link-modal"),
-    btnCloseLinkModal: document.getElementById("btn-close-link-modal"),
-    btnCancelLinkModal: document.getElementById("btn-cancel-link-modal"),
-    inputLinkPath: document.getElementById("input-link-path"),
-    btnNativeBrowse: document.getElementById("btn-native-browse"),
-    btnConfirmLinkPath: document.getElementById("btn-confirm-link-path"),
-    linkModalError: document.getElementById("link-modal-error"),
-    toastContainer: document.getElementById("toast-container"),
-  };
-
-  // ---------- Utility Helpers ----------
-  function showToast(msg, type = "info") {
-    const node = document.createElement("div");
-    node.className = `toast ${type === "success" ? "toast-success" : type === "error" ? "toast-error" : ""}`;
-    node.textContent = msg;
-    el.toastContainer.appendChild(node);
-    setTimeout(() => {
-      node.remove();
-    }, 3800);
-  }
-
-  function extOf(filename) {
-    const idx = filename.lastIndexOf(".");
-    return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
-  }
-
-  function hashGradient(str) {
-    let h = 0;
-    for (let i = 0; i < str.length; i += 1) {
-      h = (h * 31 + str.charCodeAt(i)) | 0;
-    }
-    return POSTER_GRADIENTS[Math.abs(h) % POSTER_GRADIENTS.length];
-  }
-
-  function getInitials(title) {
-    const words = (title || "VP").trim().split(/\s+/).filter(Boolean);
-    if (words.length >= 2) {
-      return (words[0][0] + words[1][0]).toUpperCase();
-    }
-    return (words[0] || "VP").slice(0, 2).toUpperCase();
-  }
-
-  function formatBytes(bytes) {
-    if (!bytes || bytes <= 0) return "";
-    const units = ["B", "KB", "MB", "GB"];
-    let val = bytes;
-    let u = 0;
-    while (val >= 1024 && u < units.length - 1) {
-      val /= 1024;
-      u += 1;
-    }
-    return `${val.toFixed(u >= 2 ? 1 : 0)} ${units[u]}`;
-  }
-
-  function formatTime(secs) {
-    if (!Number.isFinite(secs) || secs < 0) return "00:00";
-    const total = Math.floor(secs);
-    const hrs = Math.floor(total / 3600);
-    const mins = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (hrs > 0) {
-      return `${hrs}:${String(mins).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-    }
-    return `${String(mins).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  }
-
-  function arrayBufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
-    const chunkSize = 0x8000;
-    const chunks = [];
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
-    }
-    return btoa(chunks.join(""));
-  }
-
-  async function apiJson(url, options = {}) {
-    const resp = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
-    }
+  async function api(url, body = null) {
+    const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
   }
 
-  // ---------- Preferences Schema & Storage ----------
-  function createDefaultPrefs(title = "") {
+  function toBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  function defaultPrefs(title = "") {
     return {
-      schema_version: 1,
       show_title: title,
-      subtitles: {
-        enabled: true,
-        preferred_language: "auto",
-        preferred_label_pattern: "",
-        delay_seconds: 0.0,
-        style: {
-          font_size_px: 26,
-          font_family: "sans",
-          color: "#ffffff",
-          background: "pill",
-          edge_style: "shadow",
-          bottom_offset_pct: 8,
-        },
-      },
-      playback: {
-        last_episode_key: null,
-        episodes: {},
-      },
+      subtitles: { enabled: true, language: "auto", delay: 0, size: 22, color: "#ffffff", bg: "rgba(0, 0, 0, 0.72)" },
+      playback: { last_episode: null, watched: {} },
     };
   }
 
-  function normalizePrefs(raw, fallbackTitle = "") {
-    const base = createDefaultPrefs(fallbackTitle);
-    if (!raw || typeof raw !== "object") return base;
-    base.show_title = raw.show_title || fallbackTitle;
-    if (raw.updated_at) base.updated_at = raw.updated_at;
-    if (raw.subtitles && typeof raw.subtitles === "object") {
-      base.subtitles.enabled = raw.subtitles.enabled !== false;
-      base.subtitles.preferred_language = raw.subtitles.preferred_language || "auto";
-      base.subtitles.preferred_label_pattern = raw.subtitles.preferred_label_pattern || "";
-      base.subtitles.delay_seconds = Number(raw.subtitles.delay_seconds) || 0;
-      if (raw.subtitles.style && typeof raw.subtitles.style === "object") {
-        Object.assign(base.subtitles.style, raw.subtitles.style);
-      }
+  function getPrefs(key, title = "") {
+    if (!state.prefs.has(key)) {
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(`vp_prefs::${key}`)); } catch (_) {}
+      const p = defaultPrefs(title);
+      if (saved?.subtitles) Object.assign(p.subtitles, saved.subtitles);
+      if (saved?.playback) Object.assign(p.playback, saved.playback);
+      state.prefs.set(key, p);
     }
-    if (raw.playback && typeof raw.playback === "object") {
-      base.playback.last_episode_key = raw.playback.last_episode_key || null;
-      if (raw.playback.episodes && typeof raw.playback.episodes === "object") {
-        base.playback.episodes = { ...raw.playback.episodes };
-      }
-    }
-    return base;
+    return state.prefs.get(key);
   }
 
-  function getPrefsForKey(key, fallbackTitle = "") {
-    if (!state.prefsByKey.has(key)) {
-      // Check localStorage backup first
-      let loaded = null;
-      try {
-        const ls = localStorage.getItem(`vplayer_prefs::${key}`);
-        if (ls) loaded = JSON.parse(ls);
-      } catch (_) {}
-      state.prefsByKey.set(key, normalizePrefs(loaded, fallbackTitle));
-    }
-    return state.prefsByKey.get(key);
-  }
-
-  function storeLocalBackupPrefs(key, prefs) {
-    try {
-      localStorage.setItem(`vplayer_prefs::${key}`, JSON.stringify(prefs));
-    } catch (_) {}
-  }
-
-  // ---------- IndexedDB Persistence for Dropped Folder Handles ----------
-  const IDB_NAME = "vplayer_handles_db";
-  const IDB_STORE = "roots";
-
-  function openIdb() {
+  // ---------- IndexedDB (keeps dropped folders/files across restarts) ----------
+  function openDB() {
     return new Promise((resolve, reject) => {
-      if (!window.indexedDB) {
-        reject(new Error("IndexedDB unavailable"));
-        return;
-      }
-      const req = indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(IDB_STORE)) {
-          db.createObjectStore(IDB_STORE, { keyPath: "rootId" });
-        }
-      };
+      const req = indexedDB.open("vplayer_simple_db", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("roots", { keyPath: "rootId" });
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
   }
 
-  async function saveHandleToIdb(rootId, rootName, dirHandle) {
-    try {
-      const db = await openIdb();
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).put({ rootId, rootName, dirHandle, savedAt: Date.now() });
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
-      });
-    } catch (_) {}
-  }
-
-  async function loadHandlesFromIdb() {
-    try {
-      const db = await openIdb();
-      return await new Promise((resolve) => {
-        const tx = db.transaction(IDB_STORE, "readonly");
-        const req = tx.objectStore(IDB_STORE).getAll();
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => resolve([]);
-      });
-    } catch (_) {
-      return [];
-    }
-  }
-
-  async function clearHandlesIdb() {
-    try {
-      const db = await openIdb();
-      await new Promise((resolve) => {
-        const tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).clear();
-        tx.oncomplete = resolve;
-        tx.onerror = resolve;
-      });
-    } catch (_) {}
-  }
-
-  // ---------- Directory Walking (FileSystemHandle + webkitEntry + FileList) ----------
-  async function walkDirectoryHandle(dirHandle, rootId, rootName, relPrefix = "", forceType = "auto", outEntries = []) {
-    state.dirHandleCache.set(`${rootId}::${relPrefix}`, dirHandle);
-    for await (const [name, handle] of dirHandle.entries()) {
-      if (name.startsWith(".") && name.toLowerCase() !== PREFS_FILENAME) continue;
-      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
-      if (handle.kind === "directory") {
-        const low = name.toLowerCase();
-        if (low === "node_modules" || low === "__pycache__" || low === "$recycle.bin") continue;
-        await walkDirectoryHandle(handle, rootId, rootName, relPath, forceType, outEntries);
-      } else if (handle.kind === "file") {
-        const ext = extOf(name);
-        const isPrefs = name.toLowerCase() === PREFS_FILENAME;
-        if (!isPrefs && !VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
-        const file = await handle.getFile();
-        const fileId = `bh_${rootId}_${relPath}`;
-        state.fileAccessMap.set(fileId, { fileHandle: handle, fileObj: null, rootId });
-        outEntries.push({
-          id: fileId,
-          root_id: rootId,
-          root_name: rootName,
-          rel_path: relPath,
-          name,
-          size: file.size,
-          last_modified: file.lastModified,
-          force_type: forceType,
-        });
-      }
-    }
-    return outEntries;
-  }
-
-  function readAllDirectoryEntries(reader) {
-    return new Promise((resolve, reject) => {
-      const all = [];
-      function step() {
-        reader.readEntries(
-          (batch) => {
-            if (!batch.length) {
-              resolve(all);
-            } else {
-              all.push(...batch);
-              step();
-            }
-          },
-          reject
-        );
-      }
-      step();
+  async function idbSave(record) {
+    const db = await openDB().catch(() => null);
+    if (!db) return;
+    const item = {
+      rootId: record.rootId, rootName: record.rootName, kind: record.kind,
+      dirHandle: record.dirHandle || null, fileHandles: record.fileHandles || null, entries: record.entries || [],
+    };
+    await new Promise((res) => {
+      const tx = db.transaction("roots", "readwrite");
+      tx.objectStore("roots").put(item);
+      tx.oncomplete = res;
+      tx.onerror = res;
     });
   }
 
-  function fileFromEntry(fileEntry) {
-    return new Promise((resolve, reject) => fileEntry.file(resolve, reject));
+  async function idbAll() {
+    const db = await openDB().catch(() => null);
+    if (!db) return [];
+    return await new Promise((res) => {
+      const req = db.transaction("roots").objectStore("roots").getAll();
+      req.onsuccess = () => res(req.result || []);
+      req.onerror = () => res([]);
+    });
   }
 
-  async function walkWebkitEntry(entry, rootId, rootName, relPrefix = "", forceType = "auto", outEntries = []) {
+  async function idbDelete(rootId) {
+    const db = await openDB().catch(() => null);
+    if (!db) return;
+    await new Promise((res) => {
+      const tx = db.transaction("roots", "readwrite");
+      tx.objectStore("roots").delete(rootId);
+      tx.oncomplete = res;
+      tx.onerror = res;
+    });
+  }
+
+  async function saveSessionToPython() {
+    try {
+      await api("/api/session", {
+        roots: state.browserRoots.map((r) => ({ rootId: r.rootId, rootName: r.rootName, kind: r.kind, entries: r.entries })),
+        overrides: Object.fromEntries(state.overrides),
+        explicit_dirs: Object.fromEntries(state.explicitDirs),
+      });
+    } catch (_) {}
+  }
+
+  // ---------- Walking Dropped Folders & Files ----------
+  async function walkDirHandle(dirHandle, rootId, rootName, prefix = "", force = "auto", out = []) {
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (name.startsWith(".") && name.toLowerCase() !== PREFS_FILE) continue;
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (handle.kind === "directory") {
+        await walkDirHandle(handle, rootId, rootName, rel, force, out);
+      } else {
+        const ext = extOf(name);
+        if (name.toLowerCase() !== PREFS_FILE && !VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
+        const file = await handle.getFile();
+        const id = `bh_${rootId}_${rel}`;
+        state.files.set(id, { fileHandle: handle, fileObj: null, rootId, relPath: rel });
+        out.push({ id, root_id: rootId, root_name: rootName, rel_path: rel, name, size: file.size, force_type: force });
+      }
+    }
+    return out;
+  }
+
+  async function walkWebkitEntry(entry, rootId, rootName, prefix = "", force = "auto", out = []) {
     if (entry.isDirectory) {
       const reader = entry.createReader();
-      const children = await readAllDirectoryEntries(reader);
+      const children = await new Promise((res) => {
+        const all = [];
+        const step = () => reader.readEntries((b) => (b.length ? (all.push(...b), step()) : res(all)));
+        step();
+      });
       for (const child of children) {
-        if (child.name.startsWith(".") && child.name.toLowerCase() !== PREFS_FILENAME) continue;
-        const nextRel = relPrefix ? `${relPrefix}/${child.name}` : child.name;
-        await walkWebkitEntry(child, rootId, rootName, nextRel, forceType, outEntries);
+        const rel = prefix ? `${prefix}/${child.name}` : child.name;
+        await walkWebkitEntry(child, rootId, rootName, rel, force, out);
       }
     } else if (entry.isFile) {
       const ext = extOf(entry.name);
-      const isPrefs = entry.name.toLowerCase() === PREFS_FILENAME;
-      if (!isPrefs && !VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) return outEntries;
-      const file = await fileFromEntry(entry);
-      const relPath = relPrefix || entry.name;
-      const fileId = `be_${rootId}_${relPath}`;
-      state.fileAccessMap.set(fileId, { fileHandle: null, fileObj: file, rootId });
-      outEntries.push({
-        id: fileId,
-        root_id: rootId,
-        root_name: rootName,
-        rel_path: relPath,
-        name: entry.name,
-        size: file.size,
-        last_modified: file.lastModified,
-        force_type: forceType,
-      });
+      if (entry.name.toLowerCase() !== PREFS_FILE && !VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) return out;
+      const file = await new Promise((res) => entry.file(res));
+      const rel = prefix || entry.name;
+      const id = `be_${rootId}_${rel}`;
+      state.files.set(id, { fileHandle: null, fileObj: file, rootId, relPath: rel });
+      out.push({ id, root_id: rootId, root_name: rootName, rel_path: rel, name: entry.name, size: file.size, force_type: force });
     }
-    return outEntries;
+    return out;
   }
 
-  async function readBrowserFileObject(fileId) {
-    const access = state.fileAccessMap.get(fileId);
-    if (!access) return null;
-    if (access.fileObj) return access.fileObj;
-    if (access.fileHandle) {
-      return await access.fileHandle.getFile();
+  async function addDirHandle(dirHandle, force = "auto") {
+    let existing = null;
+    for (const r of state.browserRoots) {
+      if (r.dirHandle && await r.dirHandle.isSameEntry?.(dirHandle).catch(() => false)) { existing = r; break; }
+      if (r.rootName === dirHandle.name && r.snapshotOnly) { existing = r; break; }
     }
-    return null;
+    const rootId = existing ? existing.rootId : `b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const entries = await walkDirHandle(dirHandle, rootId, dirHandle.name, "", force, []);
+    if (!entries.length) return 0;
+
+    const rec = { rootId, rootName: dirHandle.name, kind: "directory", dirHandle, fileHandles: null, entries, needsPermission: false, snapshotOnly: false };
+    if (existing) state.browserRoots[state.browserRoots.indexOf(existing)] = rec;
+    else state.browserRoots.push(rec);
+    await idbSave(rec);
+    return entries.length;
   }
 
-  async function resolveShowDirectoryHandle(rootId, relDir) {
-    const cacheKey = `${rootId}::${relDir}`;
-    if (state.dirHandleCache.has(cacheKey)) {
-      return state.dirHandleCache.get(cacheKey);
+  async function addLooseHandles(entries, handlesMap) {
+    let root = state.browserRoots.find((r) => r.rootId === "loose_handles");
+    if (!root) {
+      root = { rootId: "loose_handles", rootName: "Loose Files", kind: "loose_handles", dirHandle: null, fileHandles: {}, entries: [], needsPermission: false, snapshotOnly: false };
+      state.browserRoots.push(root);
     }
-    const root = state.browserRoots.find((r) => r.rootId === rootId);
-    if (!root || !root.dirHandle) return null;
-    let cur = root.dirHandle;
-    const parts = (relDir || "").split("/").filter(Boolean);
-    for (const part of parts) {
-      try {
-        cur = await cur.getDirectoryHandle(part);
-      } catch (_) {
-        return null;
-      }
+    Object.assign(root.fileHandles, handlesMap);
+    for (const e of entries) {
+      const i = root.entries.findIndex((x) => x.name === e.name && x.size === e.size);
+      if (i >= 0) root.entries[i] = e;
+      else root.entries.push(e);
     }
-    state.dirHandleCache.set(cacheKey, cur);
-    return cur;
+    await idbSave(root);
   }
 
-  // ---------- Handling Drops & File/Folder Pickers ----------
-  async function ingestDropEvent(e, forceMode = "auto") {
-    const dt = e.dataTransfer;
-    if (!dt) return;
+  async function handleDrop(e, force = "auto") {
+    const items = [...(e.dataTransfer?.items || [])];
+    const hasFSA = items.some((i) => typeof i.getAsFileSystemHandle === "function");
+    // Must grab handles/entries synchronously before any await
+    const fsaPromises = hasFSA ? items.filter((i) => i.kind === "file").map((i) => i.getAsFileSystemHandle()) : null;
+    const webkitEntries = !fsaPromises ? items.map((i) => i.webkitGetAsEntry?.()).filter(Boolean) : null;
 
-    // CRITICAL: Extract handles/entries synchronously before any await!
-    const rawItems = [...(dt.items || [])];
-    const hasFSA = rawItems.some((item) => typeof item.getAsFileSystemHandle === "function");
-    const handlePromises = hasFSA
-      ? rawItems.filter((i) => i.kind === "file").map((i) => i.getAsFileSystemHandle())
-      : null;
-    const webkitEntries = !handlePromises
-      ? rawItems
-          .filter((i) => i.kind === "file" && typeof i.webkitGetAsEntry === "function")
-          .map((i) => i.webkitGetAsEntry())
-          .filter(Boolean)
-      : null;
-    const fallbackFiles = !handlePromises && (!webkitEntries || !webkitEntries.length) ? [...(dt.files || [])] : null;
-
-    let addedCount = 0;
-
-    if (handlePromises && handlePromises.length) {
-      const handles = (await Promise.all(handlePromises)).filter(Boolean);
-      const looseEntries = [];
-      for (const handle of handles) {
-        if (handle.kind === "directory") {
-          const rootId = `b_${Date.now()}_${state.rootCounter++}`;
-          const entries = await walkDirectoryHandle(handle, rootId, handle.name, "", forceMode, []);
-          if (entries.length) {
-            state.browserRoots.push({
-              rootId,
-              rootName: handle.name,
-              dirHandle: handle,
-              entries,
-              needsPermission: false,
-            });
-            await saveHandleToIdb(rootId, handle.name, handle);
-            addedCount += entries.length;
-          }
-        } else if (handle.kind === "file") {
-          const ext = extOf(handle.name);
-          if (!VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
-          const file = await handle.getFile();
-          const fileId = `bh_loose_${Date.now()}_${state.rootCounter++}`;
-          state.fileAccessMap.set(fileId, { fileHandle: handle, fileObj: null, rootId: "loose" });
-          looseEntries.push({
-            id: fileId,
-            root_id: "loose",
-            root_name: "",
-            rel_path: handle.name,
-            name: handle.name,
-            size: file.size,
-            last_modified: file.lastModified,
-            force_type: forceMode,
-          });
+    let count = 0;
+    if (fsaPromises?.length) {
+      const handles = (await Promise.all(fsaPromises)).filter(Boolean);
+      const loose = [], looseHandles = {};
+      for (const h of handles) {
+        if (h.kind === "directory") {
+          count += await addDirHandle(h, force);
+        } else if (VIDEO_EXTS.has(extOf(h.name)) || SUB_EXTS.has(extOf(h.name))) {
+          const f = await h.getFile();
+          const id = `bh_loose_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          state.files.set(id, { fileHandle: h, fileObj: null, rootId: "loose_handles" });
+          looseHandles[id] = h;
+          loose.push({ id, root_id: "loose_handles", root_name: "", rel_path: h.name, name: h.name, size: f.size, force_type: force });
         }
       }
-      if (looseEntries.length) {
-        addLooseEntries(looseEntries);
-        addedCount += looseEntries.length;
+      if (loose.length) {
+        await addLooseHandles(loose, looseHandles);
+        count += loose.length;
       }
-    } else if (webkitEntries && webkitEntries.length) {
-      const looseEntries = [];
+    } else if (webkitEntries?.length) {
       for (const entry of webkitEntries) {
         if (entry.isDirectory) {
-          const rootId = `b_${Date.now()}_${state.rootCounter++}`;
-          const entries = await walkWebkitEntry(entry, rootId, entry.name, "", forceMode, []);
+          const rootId = `b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const entries = await walkWebkitEntry(entry, rootId, entry.name, "", force, []);
           if (entries.length) {
-            state.browserRoots.push({
-              rootId,
-              rootName: entry.name,
-              dirHandle: null,
-              entries,
-              needsPermission: false,
-            });
-            addedCount += entries.length;
+            const rec = { rootId, rootName: entry.name, kind: "snapshot", dirHandle: null, fileHandles: null, entries, needsPermission: false, snapshotOnly: false };
+            state.browserRoots.push(rec);
+            await idbSave(rec);
+            count += entries.length;
           }
-        } else if (entry.isFile) {
-          const ext = extOf(entry.name);
-          if (!VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
-          const file = await fileFromEntry(entry);
-          const fileId = `be_loose_${Date.now()}_${state.rootCounter++}`;
-          state.fileAccessMap.set(fileId, { fileHandle: null, fileObj: file, rootId: "loose" });
-          looseEntries.push({
-            id: fileId,
-            root_id: "loose",
-            root_name: "",
-            rel_path: entry.name,
-            name: entry.name,
-            size: file.size,
-            last_modified: file.lastModified,
-            force_type: forceMode,
-          });
         }
       }
-      if (looseEntries.length) {
-        addLooseEntries(looseEntries);
-        addedCount += looseEntries.length;
-      }
-    } else if (fallbackFiles && fallbackFiles.length) {
-      addedCount += ingestFlatFileList(fallbackFiles, forceMode);
     }
 
-    if (addedCount === 0) {
-      showToast("No supported video or subtitle files found in dropped items.", "error");
-      return;
+    if (count > 0) {
+      await saveSessionToPython();
+      await rebuildLibrary(true);
     }
-
-    await rebuildAndRender({ autoSwitchSection: true });
-    showToast(`Added ${addedCount} media/subtitle file(s).`, "success");
   }
 
-  function addLooseEntries(entries) {
-    let looseRoot = state.browserRoots.find((r) => r.rootId === "loose");
-    if (!looseRoot) {
-      looseRoot = { rootId: "loose", rootName: "Loose Files", dirHandle: null, entries: [], needsPermission: false };
-      state.browserRoots.push(looseRoot);
-    }
-    looseRoot.entries.push(...entries);
-  }
-
-  function ingestFlatFileList(files, forceMode = "auto") {
-    const byRootName = new Map();
-    const loose = [];
-    let count = 0;
-
-    for (const file of files) {
+  async function ingestFileList(fileList) {
+    const groups = new Map();
+    for (const file of fileList) {
       const ext = extOf(file.name);
-      const isPrefs = file.name.toLowerCase() === PREFS_FILENAME;
-      if (!isPrefs && !VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
-
-      const rel = file.webkitRelativePath || "";
-      if (rel && rel.includes("/")) {
-        const parts = rel.split("/");
-        const rootName = parts[0];
-        const innerPath = parts.slice(1).join("/");
-        if (!byRootName.has(rootName)) {
-          byRootName.set(rootName, {
-            rootId: `bf_${Date.now()}_${state.rootCounter++}`,
-            rootName,
-            entries: [],
-          });
-        }
-        const bucket = byRootName.get(rootName);
-        const fileId = `bf_${bucket.rootId}_${innerPath}`;
-        state.fileAccessMap.set(fileId, { fileHandle: null, fileObj: file, rootId: bucket.rootId });
-        bucket.entries.push({
-          id: fileId,
-          root_id: bucket.rootId,
-          root_name: rootName,
-          rel_path: innerPath,
-          name: file.name,
-          size: file.size,
-          last_modified: file.lastModified,
-          force_type: forceMode,
-        });
-        count += 1;
-      } else {
-        const fileId = `bf_loose_${Date.now()}_${state.rootCounter++}`;
-        state.fileAccessMap.set(fileId, { fileHandle: null, fileObj: file, rootId: "loose" });
-        loose.push({
-          id: fileId,
-          root_id: "loose",
-          root_name: "",
-          rel_path: file.name,
-          name: file.name,
-          size: file.size,
-          last_modified: file.lastModified,
-          force_type: forceMode,
-        });
-        count += 1;
-      }
+      if (file.name.toLowerCase() !== PREFS_FILE && !VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
+      const parts = (file.webkitRelativePath || "").split("/").filter(Boolean);
+      const rootName = parts.length > 1 ? parts[0] : "Loose Files";
+      const rel = parts.length > 1 ? parts.slice(1).join("/") : file.name;
+      if (!groups.has(rootName)) groups.set(rootName, { rootId: `bf_${Date.now()}_${groups.size}`, rootName: parts.length > 1 ? rootName : "", entries: [] });
+      const g = groups.get(rootName);
+      const id = `bf_${g.rootId}_${rel}`;
+      state.files.set(id, { fileHandle: null, fileObj: file, rootId: g.rootId });
+      g.entries.push({ id, root_id: g.rootId, root_name: g.rootName, rel_path: rel, name: file.name, size: file.size, force_type: "auto" });
     }
-
-    for (const bucket of byRootName.values()) {
-      state.browserRoots.push({
-        rootId: bucket.rootId,
-        rootName: bucket.rootName,
-        dirHandle: null,
-        entries: bucket.entries,
-        needsPermission: false,
-      });
+    for (const [name, g] of groups) {
+      const rec = { rootId: g.rootId, rootName: name, kind: "snapshot", dirHandle: null, fileHandles: null, entries: g.entries, needsPermission: false, snapshotOnly: false };
+      state.browserRoots.push(rec);
+      await idbSave(rec);
     }
-    if (loose.length) {
-      addLooseEntries(loose);
+    if (groups.size) {
+      await saveSessionToPython();
+      await rebuildLibrary(true);
     }
-    return count;
   }
 
-  async function pickFolderViaBrowser() {
-    if (typeof window.showDirectoryPicker === "function") {
-      try {
-        const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
-        const rootId = `b_${Date.now()}_${state.rootCounter++}`;
-        const entries = await walkDirectoryHandle(dirHandle, rootId, dirHandle.name, "", "auto", []);
-        if (!entries.length) {
-          showToast("Selected folder has no supported video or subtitle files.", "error");
-          return;
-        }
-        state.browserRoots.push({
-          rootId,
-          rootName: dirHandle.name,
-          dirHandle,
-          entries,
-          needsPermission: false,
-        });
-        await saveHandleToIdb(rootId, dirHandle.name, dirHandle);
-        await rebuildAndRender({ autoSwitchSection: true });
-        showToast(`Loaded "${dirHandle.name}" (${entries.length} files).`, "success");
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        showToast(`Unable to open folder: ${err.message}`, "error");
-      }
-      return;
-    }
-    el.inputFolder.click();
-  }
-
-  // ---------- Organizing & Merging Libraries ----------
-  async function organizeBrowserEntries() {
-    const allEntries = [];
-    for (const root of state.browserRoots) {
-      if (root.needsPermission) continue;
-      for (const entry of root.entries) {
-        const overrideKey = `${entry.root_id}/${entry.rel_path}`;
-        const overrideType = state.browserOverrides.get(overrideKey);
-        allEntries.push(overrideType ? { ...entry, force_type: overrideType } : entry);
-      }
-    }
-
-    if (!allEntries.length) {
-      state.browserLibrary = { tv_shows: [], movies: [] };
-      return;
-    }
-
-    const organized = await apiJson("/api/organize", {
-      method: "POST",
-      body: JSON.stringify({ files: allEntries }),
-    });
-    state.browserLibrary = organized;
-
-    // Load vplayer_prefs.json files found in dropped show or movie folders
-    for (const show of organized.tv_shows || []) {
-      let loadedFromFolder = false;
-      for (const ref of show.folder_refs || []) {
-        if (ref.prefs_file && ref.prefs_file.id) {
+  // ---------- Organize & Merge Disk + Browser Libraries ----------
+  async function loadBrowserFolderPrefs(items, isShows) {
+    for (const item of items) {
+      const refs = isShows ? (item.folder_refs || []) : (item.folder_ref ? [item.folder_ref] : []);
+      const key = isShows ? item.key : `movie::${item.id}`;
+      if (!isShows) item.prefsKey = key;
+      for (const ref of refs) {
+        const acc = ref.prefs_file ? state.files.get(ref.prefs_file.id) : null;
+        const file = acc?.fileObj || (acc?.fileHandle && !acc.needsPermission ? await acc.fileHandle.getFile().catch(() => null) : null);
+        if (file) {
           try {
-            const file = await readBrowserFileObject(ref.prefs_file.id);
-            if (file) {
-              const parsed = JSON.parse(await file.text());
-              state.prefsByKey.set(show.key, normalizePrefs(parsed, show.title));
-              loadedFromFolder = true;
-              break;
-            }
+            const data = JSON.parse(await file.text());
+            const merged = defaultPrefs(item.title);
+            if (data.subtitles) Object.assign(merged.subtitles, data.subtitles);
+            if (data.playback) Object.assign(merged.playback, data.playback);
+            state.prefs.set(key, merged);
+            break;
           } catch (_) {}
         }
       }
-      if (!loadedFromFolder && show.cached_prefs) {
-        state.prefsByKey.set(show.key, normalizePrefs(show.cached_prefs, show.title));
-      } else if (!state.prefsByKey.has(show.key)) {
-        getPrefsForKey(show.key, show.title);
-      }
-    }
-
-    for (const movie of organized.movies || []) {
-      const mKey = `movie::${movie.id}`;
-      movie.prefsKey = mKey;
-      if (movie.folder_ref && movie.folder_ref.prefs_file && movie.folder_ref.prefs_file.id) {
-        try {
-          const file = await readBrowserFileObject(movie.folder_ref.prefs_file.id);
-          if (file) {
-            const parsed = JSON.parse(await file.text());
-            state.prefsByKey.set(mKey, normalizePrefs(parsed, movie.title));
-            continue;
-          }
-        } catch (_) {}
-      }
-      getPrefsForKey(mKey, movie.title);
     }
   }
 
-  async function refreshDiskLibrary() {
-    const data = await apiJson("/api/library");
-    state.diskLibrary = data;
-
-    // Populate prefs from disk_prefs / cached_prefs
-    const diskPrefs = data.disk_prefs || {};
-    const cachedPrefs = data.cached_prefs || {};
-
-    for (const show of data.tv_shows || []) {
-      let foundDisk = false;
-      for (const ref of show.folder_refs || []) {
-        const dpKey = `${ref.root_id}::${ref.rel_dir || ""}`;
-        if (diskPrefs[dpKey]) {
-          state.prefsByKey.set(show.key, normalizePrefs(diskPrefs[dpKey], show.title));
-          foundDisk = true;
-          break;
-        }
-      }
-      if (!foundDisk && cachedPrefs[show.key]) {
-        state.prefsByKey.set(show.key, normalizePrefs(cachedPrefs[show.key], show.title));
-      } else if (!state.prefsByKey.has(show.key)) {
-        getPrefsForKey(show.key, show.title);
-      }
-    }
-
-    for (const movie of data.movies || []) {
-      const mKey = `movie::${movie.id}`;
-      movie.prefsKey = mKey;
-      if (movie.folder_ref) {
-        const dpKey = `${movie.folder_ref.root_id}::${movie.folder_ref.rel_dir || ""}`;
-        if (diskPrefs[dpKey]) {
-          state.prefsByKey.set(mKey, normalizePrefs(diskPrefs[dpKey], movie.title));
-          continue;
-        }
-      }
-      if (cachedPrefs[mKey]) {
-        state.prefsByKey.set(mKey, normalizePrefs(cachedPrefs[mKey], movie.title));
-      } else if (!state.prefsByKey.has(mKey)) {
-        getPrefsForKey(mKey, movie.title);
+  async function refreshDisk() {
+    state.diskLib = await api("/api/library");
+    const dp = state.diskLib.disk_prefs || {};
+    const cp = state.diskLib.cached_prefs || {};
+    for (const s of state.diskLib.tv_shows || []) {
+      const diskPref = (s.folder_refs || []).map((r) => dp[`${r.root_id}::${r.rel_dir || ""}`]).find(Boolean);
+      const raw = diskPref || cp[s.key];
+      if (raw) {
+        const p = defaultPrefs(s.title);
+        if (raw.subtitles) Object.assign(p.subtitles, raw.subtitles);
+        if (raw.playback) Object.assign(p.playback, raw.playback);
+        state.prefs.set(s.key, p);
       }
     }
   }
 
-  function mergeLibraries() {
+  async function rebuildLibrary(autoTab = false) {
+    const allEntries = [];
+    for (const r of state.browserRoots) {
+      for (const e of r.entries || []) {
+        const ov = state.overrides.get(`${e.root_id}/${e.rel_path}`);
+        allEntries.push(ov ? { ...e, force_type: ov } : e);
+      }
+    }
+    state.browserLib = allEntries.length ? await api("/api/sort", { files: allEntries }) : { tv_shows: [], movies: [] };
+    for (const s of state.browserLib.tv_shows || []) {
+      if (state.browserLib.cached_prefs?.[s.key] && !state.prefs.has(s.key)) {
+        const p = defaultPrefs(s.title);
+        Object.assign(p.subtitles, state.browserLib.cached_prefs[s.key].subtitles || {});
+        state.prefs.set(s.key, p);
+      }
+    }
+    await loadBrowserFolderPrefs(state.browserLib.tv_shows || [], true);
+    await loadBrowserFolderPrefs(state.browserLib.movies || [], false);
+
+    // Merge shows by key
     const showMap = new Map();
-
-    function mergeShow(srcShow, sourceKind) {
-      const existing = showMap.get(srcShow.key);
-      const clone = {
-        ...srcShow,
-        sourceKind,
-        folder_refs: [...(srcShow.folder_refs || [])],
-        seasons: (srcShow.seasons || []).map((s) => ({
-          ...s,
-          episodes: s.episodes.map((ep) => ({ ...ep, sourceKind })),
-        })),
-      };
-      if (!existing) {
-        showMap.set(srcShow.key, clone);
-        return;
-      }
-
-      // Merge folder refs & seasons
-      existing.folder_refs.push(...clone.folder_refs);
-      const seasonMap = new Map(existing.seasons.map((s) => [s.season, s]));
-      for (const s of clone.seasons) {
-        if (!seasonMap.has(s.season)) {
-          seasonMap.set(s.season, s);
+    for (const [src, list] of [["disk", state.diskLib.tv_shows || []], ["browser", state.browserLib.tv_shows || []]]) {
+      for (const s of list) {
+        const clone = { ...s, seasons: s.seasons.map((sn) => ({ ...sn, episodes: sn.episodes.map((ep) => ({ ...ep, src })) })) };
+        if (!showMap.has(s.key)) {
+          showMap.set(s.key, clone);
         } else {
-          const targetSeason = seasonMap.get(s.season);
-          const seenIds = new Set(targetSeason.episodes.map((e) => `${e.name}:${e.size}`));
-          for (const ep of s.episodes) {
-            const sig = `${ep.name}:${ep.size}`;
-            if (!seenIds.has(sig)) {
-              targetSeason.episodes.push(ep);
-              seenIds.add(sig);
-            }
+          const cur = showMap.get(s.key);
+          cur.folder_refs = [...cur.folder_refs, ...clone.folder_refs];
+          for (const sn of clone.seasons) {
+            const target = cur.seasons.find((x) => x.season === sn.season);
+            if (!target) cur.seasons.push(sn);
+            else target.episodes = [...target.episodes, ...sn.episodes].sort((a, b) => a.episode - b.episode);
           }
-          targetSeason.episodes.sort((a, b) => a.season - b.season || a.episode - b.episode || a.name.localeCompare(b.name));
-          targetSeason.episode_count = targetSeason.episodes.length;
+          cur.seasons.sort((a, b) => a.season - b.season);
+          cur.season_count = cur.seasons.length;
+          cur.episode_count = cur.seasons.reduce((n, x) => n + x.episodes.length, 0);
         }
       }
-      existing.seasons = [...seasonMap.values()].sort((a, b) => a.season - b.season);
-      existing.season_count = existing.seasons.length;
-      existing.episode_count = existing.seasons.reduce((acc, s) => acc + s.episodes.length, 0);
     }
+    state.shows = [...showMap.values()].sort((a, b) => a.title.localeCompare(b.title));
+    state.movies = [
+      ...(state.diskLib.movies || []).map((m) => ({ ...m, src: "disk", prefsKey: `movie::${m.id}` })),
+      ...(state.browserLib.movies || []).map((m) => ({ ...m, src: "browser", prefsKey: `movie::${m.id}` })),
+    ].sort((a, b) => a.title.localeCompare(b.title));
 
-    for (const s of state.diskLibrary.tv_shows || []) mergeShow(s, "disk");
-    for (const s of state.browserLibrary.tv_shows || []) mergeShow(s, "browser");
-
-    const shows = [...showMap.values()].sort((a, b) => a.title.localeCompare(b.title));
-
-    const movies = [];
-    const seenMovieSig = new Set();
-    for (const m of state.diskLibrary.movies || []) {
-      const sig = `${m.name}:${m.size}`;
-      seenMovieSig.add(sig);
-      movies.push({ ...m, sourceKind: "disk", prefsKey: m.prefsKey || `movie::${m.id}` });
+    if (autoTab && state.view !== "player") {
+      if (state.tab === "tv" && !state.shows.length && state.movies.length) state.tab = "movies";
+      if (state.tab === "movies" && !state.movies.length && state.shows.length) state.tab = "tv";
     }
-    for (const m of state.browserLibrary.movies || []) {
-      const sig = `${m.name}:${m.size}`;
-      if (!seenMovieSig.has(sig)) {
-        movies.push({ ...m, sourceKind: "browser", prefsKey: m.prefsKey || `movie::${m.id}` });
-      }
-    }
-    movies.sort((a, b) => a.title.localeCompare(b.title));
-
-    state.mergedLibrary = { tv_shows: shows, movies };
+    render();
   }
 
-  async function rebuildAndRender({ autoSwitchSection = false } = {}) {
-    await organizeBrowserEntries();
-    mergeLibraries();
+  // ---------- Rendering ----------
+  function render() {
+    $("count-tv").textContent = state.shows.length;
+    $("count-movies").textContent = state.movies.length;
+    $("tab-tv").classList.toggle("active", state.tab === "tv");
+    $("tab-movies").classList.toggle("active", state.tab === "movies");
 
-    if (autoSwitchSection && state.view !== "player") {
-      const hasTv = state.mergedLibrary.tv_shows.length > 0;
-      const hasMovies = state.mergedLibrary.movies.length > 0;
-      if (state.section === "tv" && !hasTv && hasMovies) {
-        state.section = "movies";
-      } else if (state.section === "movies" && !hasMovies && hasTv) {
-        state.section = "tv";
-      }
-    }
-
-    renderSidebar();
-    renderMain();
-  }
-
-  // ---------- Rendering UI ----------
-  function showHasFolderPrefsOnDisk(show) {
-    for (const ref of show.folder_refs || []) {
-      if (ref.prefs_file || ref.matched_disk_dir) return true;
-      if (ref.root_id && ref.root_id.startsWith("disk_")) {
-        const dpKey = `${ref.root_id}::${ref.rel_dir || ""}`;
-        if ((state.diskLibrary.disk_prefs || {})[dpKey]) return true;
-      }
-    }
-    return Boolean(state.explicitDiskDirs.get(show.key));
-  }
-
-  function showCanWriteToFolder(showOrMovie) {
-    const refs = showOrMovie.folder_refs || (showOrMovie.folder_ref ? [showOrMovie.folder_ref] : []);
-    for (const ref of refs) {
-      if (ref.root_id && ref.root_id.startsWith("disk_")) return "disk";
-      if (ref.matched_disk_dir) return "disk";
-      const root = state.browserRoots.find((r) => r.rootId === ref.root_id);
-      if (root && root.dirHandle) return "fsa";
-    }
-    const key = showOrMovie.key || showOrMovie.prefsKey;
-    if (key && state.explicitDiskDirs.has(key)) return "disk";
-    return "cache-only";
-  }
-
-  function renderSidebar() {
-    const showsCount = state.mergedLibrary.tv_shows.length;
-    const moviesCount = state.mergedLibrary.movies.length;
-    el.badgeTv.textContent = String(showsCount);
-    el.badgeMovies.textContent = String(moviesCount);
-
-    el.navTv.classList.toggle("active", state.section === "tv");
-    el.navMovies.classList.toggle("active", state.section === "movies");
-
-    // Linked / dropped folders footer chips
-    el.linkedFoldersList.replaceChildren();
-    const linked = state.diskLibrary.linked_roots || [];
-    for (const root of linked) {
+    // Sidebar folder chips
+    const fl = $("folder-list");
+    fl.replaceChildren();
+    for (const f of state.diskLib.linked_folders || []) {
       const chip = document.createElement("div");
-      chip.className = "linked-chip";
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "linked-chip-name";
-      nameSpan.textContent = `📁 ${root.name}`;
-      nameSpan.title = root.path;
-      const rmBtn = document.createElement("button");
-      rmBtn.className = "linked-chip-btn";
-      rmBtn.textContent = "✕";
-      rmBtn.title = "Unlink folder";
-      rmBtn.addEventListener("click", async () => {
-        await apiJson("/api/library/unlink", { method: "POST", body: JSON.stringify({ root_id: root.root_id }) });
-        await refreshDiskLibrary();
-        await rebuildAndRender();
-      });
-      chip.append(nameSpan, rmBtn);
-      el.linkedFoldersList.appendChild(chip);
+      chip.className = "folder-chip";
+      chip.innerHTML = `<span title="">📁 </span><button title="Unlink">✕</button>`;
+      chip.querySelector("span").textContent = `📁 ${f.name}`;
+      chip.querySelector("span").title = f.path;
+      chip.querySelector("button").onclick = async () => {
+        await api("/api/remove-folder", { root_id: f.root_id });
+        await refreshDisk();
+        await rebuildLibrary();
+      };
+      fl.appendChild(chip);
     }
-
-    for (const broot of state.browserRoots) {
+    for (const r of state.browserRoots) {
       const chip = document.createElement("div");
-      chip.className = "linked-chip";
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "linked-chip-name";
-      nameSpan.textContent = `${broot.needsPermission ? "🔒" : "📂"} ${broot.rootName}`;
-      nameSpan.title = broot.needsPermission ? "Click Reconnect to grant read access" : "Dropped browser folder";
-      chip.appendChild(nameSpan);
-      el.linkedFoldersList.appendChild(chip);
+      chip.className = "folder-chip";
+      const icon = r.snapshotOnly ? "🗂" : r.needsPermission ? "🔒" : "📂";
+      chip.innerHTML = `<span></span><button title="Remove">✕</button>`;
+      chip.querySelector("span").textContent = `${icon} ${r.rootName}`;
+      chip.querySelector("button").onclick = async () => {
+        state.browserRoots = state.browserRoots.filter((x) => x.rootId !== r.rootId);
+        await idbDelete(r.rootId);
+        await saveSessionToPython();
+        await rebuildLibrary();
+      };
+      fl.appendChild(chip);
     }
 
-    const needsReconnect = state.browserRoots.some((r) => r.needsPermission);
-    el.btnReconnectAll.classList.toggle("hidden", !needsReconnect);
-    el.btnClearDropped.classList.toggle("hidden", state.browserRoots.length === 0);
-  }
+    const locked = state.browserRoots.filter((r) => r.needsPermission).length;
+    const snapshots = state.browserRoots.filter((r) => r.snapshotOnly).length;
+    $("btn-unlock-sidebar").classList.toggle("hidden", locked === 0);
+    $("btn-clear-dropped").classList.toggle("hidden", state.browserRoots.length === 0);
 
-  function renderMain() {
-    const query = state.searchQuery.trim().toLowerCase();
-    const hasAnyMedia =
-      state.mergedLibrary.tv_shows.length > 0 || state.mergedLibrary.movies.length > 0;
+    // Restore banner
+    const banner = $("restore-banner");
+    if (state.view === "player" || (!locked && !snapshots)) {
+      banner.classList.add("hidden");
+    } else if (locked) {
+      banner.classList.remove("hidden");
+      $("banner-title").textContent = `Restored ${locked} folder(s) from your previous session`;
+      $("banner-desc").textContent = "Click Unlock Playback Access (or press Play on any item) to grant browser permission.";
+      $("btn-banner-unlock").classList.remove("hidden");
+      $("btn-banner-link").classList.add("hidden");
+    } else {
+      banner.classList.remove("hidden");
+      $("banner-title").textContent = "Restored previous session list";
+      $("banner-desc").textContent = "Re-drop folders or click Link Local Path so videos stay playable across restarts.";
+      $("btn-banner-unlock").classList.add("hidden");
+      $("btn-banner-link").classList.remove("hidden");
+    }
 
-    el.emptyState.classList.add("hidden");
-    el.viewTvGrid.classList.add("hidden");
-    el.viewTvDetail.classList.add("hidden");
-    el.viewMoviesGrid.classList.add("hidden");
-    el.viewPlayer.classList.add("hidden");
-    el.btnBackToGrid.classList.add("hidden");
+    // Views
+    ["view-empty", "view-tv", "view-show", "view-movies", "view-player"].forEach((id) => $(id).classList.add("hidden"));
+    $("btn-back").classList.toggle("hidden", state.view === "grid");
 
-    if (state.view === "player" && state.currentMedia) {
-      el.viewPlayer.classList.remove("hidden");
-      el.btnBackToGrid.classList.remove("hidden");
-      el.pageTitle.textContent = state.currentMedia.type === "episode"
-        ? state.currentMedia.show.title
-        : state.currentMedia.item.title;
-      el.pageMeta.textContent = state.currentMedia.type === "episode"
-        ? state.currentMedia.item.episode_code
-        : (state.currentMedia.item.year ? String(state.currentMedia.item.year) : "Movie");
+    if (state.view === "player" && state.playing) {
+      $("view-player").classList.remove("hidden");
+      $("page-title").textContent = state.playing.type === "episode" ? state.playing.show.title : state.playing.item.title;
       return;
     }
 
-    if (!hasAnyMedia) {
-      el.emptyState.classList.remove("hidden");
-      el.pageTitle.textContent = state.section === "tv" ? "TV Shows" : "Movies";
-      el.pageMeta.textContent = "";
+    if (!state.shows.length && !state.movies.length) {
+      $("view-empty").classList.remove("hidden");
+      $("page-title").textContent = state.tab === "tv" ? "TV Shows" : "Movies";
       return;
     }
 
-    if (state.section === "tv") {
-      if (state.view === "show-detail" && state.selectedShowKey) {
-        const show = state.mergedLibrary.tv_shows.find((s) => s.key === state.selectedShowKey);
+    const q = $("search-box").value.trim().toLowerCase();
+    if (state.tab === "tv") {
+      if (state.view === "show" && state.showKey) {
+        const show = state.shows.find((s) => s.key === state.showKey);
         if (show) {
-          el.viewTvDetail.classList.remove("hidden");
-          el.btnBackToGrid.classList.remove("hidden");
-          el.pageTitle.textContent = show.title;
-          el.pageMeta.textContent = `${show.season_count} season${show.season_count === 1 ? "" : "s"} · ${show.episode_count} episodes`;
-          renderShowDetail(show);
+          $("view-show").classList.remove("hidden");
+          $("page-title").textContent = show.title;
+          renderShow(show);
           return;
         }
-        state.view = "grid";
       }
-
-      el.viewTvGrid.classList.remove("hidden");
-      el.pageTitle.textContent = "TV Shows";
-      const filtered = state.mergedLibrary.tv_shows.filter((s) => {
-        if (!query) return true;
-        if (s.title.toLowerCase().includes(query)) return true;
-        return s.seasons.some((sn) =>
-          sn.episodes.some((ep) => ep.title.toLowerCase().includes(query) || ep.episode_code.toLowerCase().includes(query))
-        );
-      });
-      el.pageMeta.textContent = `${filtered.length} show${filtered.length === 1 ? "" : "s"}`;
-      renderTvGrid(filtered);
-      return;
+      state.view = "grid";
+      $("view-tv").classList.remove("hidden");
+      $("page-title").textContent = "TV Shows";
+      renderShowsGrid(state.shows.filter((s) => !q || s.title.toLowerCase().includes(q)));
+    } else {
+      state.view = "grid";
+      $("view-movies").classList.remove("hidden");
+      $("page-title").textContent = "Movies";
+      renderMoviesGrid(state.movies.filter((m) => !q || m.title.toLowerCase().includes(q)));
     }
-
-    // Movies section
-    el.viewMoviesGrid.classList.remove("hidden");
-    el.pageTitle.textContent = "Movies";
-    const filteredMovies = state.mergedLibrary.movies.filter((m) => {
-      if (!query) return true;
-      return m.title.toLowerCase().includes(query) || (m.year && String(m.year).includes(query));
-    });
-    el.pageMeta.textContent = `${filteredMovies.length} movie${filteredMovies.length === 1 ? "" : "s"}`;
-    renderMoviesGrid(filteredMovies);
   }
 
-  function renderTvGrid(shows) {
-    el.tvGrid.replaceChildren();
-    if (!shows.length) {
-      const msg = document.createElement("p");
-      msg.style.color = "var(--text-muted)";
-      msg.textContent = state.searchQuery
-        ? "No TV shows match your search."
-        : "No TV shows added yet. Drag & drop a TV show folder anywhere!";
-      el.tvGrid.appendChild(msg);
-      return;
-    }
-
+  function renderShowsGrid(shows) {
+    const grid = $("view-tv");
+    grid.replaceChildren();
     for (const show of shows) {
-      const prefs = getPrefsForKey(show.key, show.title);
-      const epProgressMap = prefs.playback?.episodes || {};
-      const watchedCount = Object.values(epProgressMap).filter((p) => p && p.watched).length;
-      const pct = show.episode_count > 0 ? Math.round((watchedCount / show.episode_count) * 100) : 0;
-
-      const card = document.createElement("article");
-      card.className = "media-card";
+      const card = document.createElement("div");
+      card.className = "card media-card";
+      const hasSaved = (show.folder_refs || []).some((r) => r.prefs_file || state.diskLib.disk_prefs?.[`${r.root_id}::${r.rel_dir || ""}`]);
 
       const poster = document.createElement("div");
-      poster.className = "poster-art";
-      poster.style.background = hashGradient(show.title);
-      poster.addEventListener("click", () => openShowDetail(show.key));
-
-      const initials = document.createElement("div");
-      initials.className = "poster-initials";
-      initials.textContent = getInitials(show.title);
-
-      const badges = document.createElement("div");
-      badges.className = "poster-badges";
-      const countPill = document.createElement("span");
-      countPill.className = "pill";
-      countPill.textContent = `${show.season_count}S · ${show.episode_count}E`;
-      badges.appendChild(countPill);
-
-      if (showHasFolderPrefsOnDisk(show)) {
-        const prefPill = document.createElement("span");
-        prefPill.className = "pill pill-green";
-        prefPill.textContent = "Subs Saved";
-        badges.appendChild(prefPill);
-      }
-      poster.append(initials, badges);
+      poster.className = "poster";
+      poster.onclick = () => { state.view = "show"; state.showKey = show.key; state.seasonNum = show.seasons[0]?.season ?? null; render(); };
+      const pt = document.createElement("div");
+      pt.className = "poster-title";
+      pt.textContent = show.title.slice(0, 2).toUpperCase();
+      const pills = document.createElement("div");
+      pills.className = "row-gap";
+      pills.innerHTML = `<span class="pill">${show.season_count}S · ${show.episode_count}E</span>` + (hasSaved ? `<span class="pill green">Subs Saved</span>` : "");
+      poster.append(pt, pills);
 
       const body = document.createElement("div");
       body.className = "card-body";
+      const title = document.createElement("div");
+      title.className = "card-title";
+      title.textContent = show.title;
+      title.onclick = poster.onclick;
+      const btn = document.createElement("button");
+      btn.className = "btn primary small";
+      btn.textContent = "Open Show";
+      btn.onclick = poster.onclick;
+      body.append(title, btn);
 
-      const titleEl = document.createElement("div");
-      titleEl.className = "card-title";
-      titleEl.textContent = show.title;
-      titleEl.addEventListener("click", () => openShowDetail(show.key));
-
-      const subEl = document.createElement("div");
-      subEl.className = "card-sub";
-      const langSummary = prefs.subtitles?.enabled
-        ? `Subs: ${prefs.subtitles.preferred_language === "auto" ? "Auto" : prefs.subtitles.preferred_language.toUpperCase()}`
-        : "Subs: Off";
-      subEl.textContent = `${watchedCount}/${show.episode_count} watched · ${langSummary}`;
-
-      const progTrack = document.createElement("div");
-      progTrack.className = "card-progress-track";
-      const progFill = document.createElement("div");
-      progFill.className = "card-progress-fill";
-      progFill.style.width = `${pct}%`;
-      progTrack.appendChild(progFill);
-
-      const actions = document.createElement("div");
-      actions.className = "card-actions";
-      const playBtn = document.createElement("button");
-      playBtn.className = "btn btn-primary btn-sm";
-      playBtn.style.flex = "1";
-      playBtn.textContent = prefs.playback?.last_episode_key ? "Resume" : "Open";
-      playBtn.addEventListener("click", () => {
-        if (prefs.playback?.last_episode_key) {
-          const ep = findEpisodeByCode(show, prefs.playback.last_episode_key);
-          if (ep) {
-            playEpisode(show, ep);
-            return;
-          }
-        }
-        openShowDetail(show.key);
-      });
-      actions.appendChild(playBtn);
-
-      body.append(titleEl, subEl, progTrack, actions);
       card.append(poster, body);
-      el.tvGrid.appendChild(card);
+      grid.appendChild(card);
     }
   }
 
-  function findEpisodeByCode(show, code) {
-    for (const season of show.seasons || []) {
-      for (const ep of season.episodes || []) {
-        if (ep.episode_code === code) return ep;
-      }
-    }
-    return null;
-  }
-
-  function openShowDetail(showKey) {
-    state.section = "tv";
-    state.view = "show-detail";
-    state.selectedShowKey = showKey;
-    const show = state.mergedLibrary.tv_shows.find((s) => s.key === showKey);
-    if (show && show.seasons.length) {
-      state.selectedSeasonNum = show.seasons[0].season;
-    }
-    renderSidebar();
-    renderMain();
-  }
-
-  function renderShowDetail(show) {
-    const prefs = getPrefsForKey(show.key, show.title);
-    const writeMode = showCanWriteToFolder(show);
-    const folderLabel = (show.folder_refs || []).map((r) => r.folder_name).filter(Boolean).join(", ") || "Loose files";
-
-    el.showHeaderCard.replaceChildren();
-
-    const infoDiv = document.createElement("div");
-    infoDiv.className = "show-header-info";
+  function renderShow(show) {
+    const header = $("show-header");
+    header.replaceChildren();
+    const left = document.createElement("div");
     const h2 = document.createElement("h2");
     h2.textContent = show.title;
-    const meta = document.createElement("div");
-    meta.className = "show-header-meta";
+    const sub = document.createElement("div");
+    sub.className = "muted";
+    sub.textContent = `${show.season_count} season(s) · ${show.episode_count} episode(s)`;
+    left.append(h2, sub);
 
-    const folderChip = document.createElement("span");
-    folderChip.className = "pill";
-    folderChip.textContent = `📁 ${folderLabel}`;
+    const right = document.createElement("div");
+    right.className = "row-gap";
+    const moveBtn = document.createElement("button");
+    moveBtn.className = "btn small";
+    moveBtn.textContent = "Move to Movies";
+    moveBtn.onclick = () => reclassify(show.seasons.flatMap((s) => s.episodes), "movie");
+    right.appendChild(moveBtn);
+    header.append(left, right);
 
-    const modeChip = document.createElement("span");
-    modeChip.className = `pill ${writeMode !== "cache-only" ? "pill-green" : "pill-accent"}`;
-    modeChip.textContent =
-      writeMode === "disk"
-        ? "Direct Disk Prefs (vplayer_prefs.json)"
-        : writeMode === "fsa"
-        ? "Folder Handle Ready (vplayer_prefs.json)"
-        : "Browser Session Cache";
-
-    const subSummary = document.createElement("span");
-    subSummary.textContent = prefs.subtitles?.enabled
-      ? `Default subtitles: ${prefs.subtitles.preferred_language} · ${prefs.subtitles.style.font_size_px}px · delay ${prefs.subtitles.delay_seconds >= 0 ? "+" : ""}${prefs.subtitles.delay_seconds.toFixed(1)}s`
-      : "Default subtitles: Off";
-
-    meta.append(folderChip, modeChip, subSummary);
-    infoDiv.append(h2, meta);
-
-    const actionsDiv = document.createElement("div");
-    actionsDiv.className = "show-header-actions";
-
-    const playNextBtn = document.createElement("button");
-    playNextBtn.className = "btn btn-primary btn-sm";
-    const resumeCode = prefs.playback?.last_episode_key;
-    const resumeEp = resumeCode ? findEpisodeByCode(show, resumeCode) : null;
-    const firstEp = show.seasons[0]?.episodes[0];
-    playNextBtn.textContent = resumeEp ? `▶ Resume ${resumeEp.episode_code}` : "▶ Play S01E01";
-    playNextBtn.addEventListener("click", () => {
-      const target = resumeEp || firstEp;
-      if (target) playEpisode(show, target);
-    });
-
-    const editSubsBtn = document.createElement("button");
-    editSubsBtn.className = "btn btn-secondary btn-sm";
-    editSubsBtn.textContent = "⚙ Subtitle Preferences";
-    editSubsBtn.addEventListener("click", () => {
-      const target = resumeEp || firstEp;
-      if (target) {
-        playEpisode(show, target, { openPrefs: true });
-      }
-    });
-
-    const moveMoviesBtn = document.createElement("button");
-    moveMoviesBtn.className = "btn btn-ghost btn-sm";
-    moveMoviesBtn.textContent = "Move Show Items to Movies";
-    moveMoviesBtn.addEventListener("click", () => reclassifyShowItems(show, "movie"));
-
-    actionsDiv.append(playNextBtn, editSubsBtn, moveMoviesBtn);
-    el.showHeaderCard.append(infoDiv, actionsDiv);
-
-    // Season Tabs
-    el.seasonTabs.replaceChildren();
-    if (!show.seasons.some((s) => s.season === state.selectedSeasonNum) && show.seasons.length) {
-      state.selectedSeasonNum = show.seasons[0].season;
+    const tabs = $("season-tabs");
+    tabs.replaceChildren();
+    if (!show.seasons.some((s) => s.season === state.seasonNum)) state.seasonNum = show.seasons[0]?.season ?? null;
+    for (const sn of show.seasons) {
+      const b = document.createElement("button");
+      b.className = `btn small ${sn.season === state.seasonNum ? "primary" : ""}`;
+      b.textContent = `${sn.label} (${sn.episodes.length})`;
+      b.onclick = () => { state.seasonNum = sn.season; renderShow(show); };
+      tabs.appendChild(b);
     }
 
-    for (const season of show.seasons) {
-      const tab = document.createElement("button");
-      tab.className = `season-tab ${season.season === state.selectedSeasonNum ? "active" : ""}`;
-      tab.textContent = `${season.label} (${season.episode_count})`;
-      tab.addEventListener("click", () => {
-        state.selectedSeasonNum = season.season;
-        renderShowDetail(show);
-      });
-      el.seasonTabs.appendChild(tab);
-    }
-
-    // Episode List
-    el.episodeList.replaceChildren();
-    const activeSeason = show.seasons.find((s) => s.season === state.selectedSeasonNum) || show.seasons[0];
-    if (!activeSeason) return;
-
-    const q = state.searchQuery.trim().toLowerCase();
-    for (const ep of activeSeason.episodes) {
-      if (q && !ep.title.toLowerCase().includes(q) && !ep.episode_code.toLowerCase().includes(q) && !show.title.toLowerCase().includes(q)) {
-        continue;
-      }
-      const epState = prefs.playback?.episodes?.[ep.episode_code] || {};
+    const list = $("episode-list");
+    list.replaceChildren();
+    const active = show.seasons.find((s) => s.season === state.seasonNum);
+    for (const ep of active?.episodes || []) {
       const row = document.createElement("div");
-      row.className = "episode-row";
-      row.addEventListener("click", () => playEpisode(show, ep));
+      row.className = "card episode-row";
+      row.onclick = () => startPlay("episode", show.key, ep, show);
 
-      const codeBadge = document.createElement("div");
-      codeBadge.className = "ep-code";
-      codeBadge.textContent = ep.episode_code;
+      const code = document.createElement("div");
+      code.className = "ep-code";
+      code.textContent = ep.episode_code;
 
-      const epInfo = document.createElement("div");
-      epInfo.className = "ep-info";
-
-      const epTitle = document.createElement("div");
-      epTitle.className = "ep-title";
-      epTitle.textContent = ep.title;
-
-      const epMeta = document.createElement("div");
-      epMeta.className = "ep-meta";
-      const sizeSpan = document.createElement("span");
-      sizeSpan.textContent = `${ep.ext.replace(".", "").toUpperCase()} · ${formatBytes(ep.size)}`;
-      epMeta.appendChild(sizeSpan);
-
-      for (const qb of ep.quality_badges || []) {
-        const badge = document.createElement("span");
-        badge.className = "pill";
-        badge.textContent = qb;
-        epMeta.appendChild(badge);
-      }
-
-      if (ep.subtitles && ep.subtitles.length) {
-        const subBadge = document.createElement("span");
-        subBadge.className = "pill pill-accent";
-        const langs = [...new Set(ep.subtitles.map((s) => (s.language === "und" ? s.label : s.language.toUpperCase())))];
-        subBadge.textContent = `CC: ${langs.slice(0, 4).join(", ")}`;
-        epMeta.appendChild(subBadge);
-      }
-
-      epInfo.append(epTitle, epMeta);
-
-      const epActions = document.createElement("div");
-      epActions.className = "ep-actions";
-
-      if (epState.watched) {
-        const w = document.createElement("span");
-        w.className = "ep-watched-dot";
-        w.textContent = "✓ Watched";
-        epActions.appendChild(w);
-      } else if (epState.position > 10) {
-        const r = document.createElement("span");
-        r.className = "pill";
-        r.textContent = `Resume ${formatTime(epState.position)}`;
-        epActions.appendChild(r);
-      }
+      const info = document.createElement("div");
+      const name = document.createElement("div");
+      name.textContent = ep.title;
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = `${fmtSize(ep.size)}${ep.subtitles.length ? ` · ${ep.subtitles.length} sub(s)` : ""}`;
+      info.append(name, meta);
 
       const playBtn = document.createElement("button");
-      playBtn.className = "btn btn-secondary btn-sm";
+      playBtn.className = "btn small";
       playBtn.textContent = "▶ Play";
-      epActions.appendChild(playBtn);
-
-      row.append(codeBadge, epInfo, epActions);
-      el.episodeList.appendChild(row);
+      row.append(code, info, playBtn);
+      list.appendChild(row);
     }
   }
 
   function renderMoviesGrid(movies) {
-    el.moviesGrid.replaceChildren();
-    if (!movies.length) {
-      const msg = document.createElement("p");
-      msg.style.color = "var(--text-muted)";
-      msg.textContent = state.searchQuery
-        ? "No discrete movies match your search."
-        : "No discrete movies yet. Drop movie files or folders anywhere!";
-      el.moviesGrid.appendChild(msg);
-      return;
-    }
-
-    for (const movie of movies) {
-      const prefs = getPrefsForKey(movie.prefsKey, movie.title);
-      const mState = prefs.playback?.episodes?.movie || {};
-
-      const card = document.createElement("article");
-      card.className = "media-card";
+    const grid = $("view-movies");
+    grid.replaceChildren();
+    for (const m of movies) {
+      const card = document.createElement("div");
+      card.className = "card media-card";
 
       const poster = document.createElement("div");
-      poster.className = "poster-art";
-      poster.style.background = hashGradient(movie.title);
-      poster.addEventListener("click", () => playMovie(movie));
-
-      const initials = document.createElement("div");
-      initials.className = "poster-initials";
-      initials.textContent = getInitials(movie.title);
-
-      const badges = document.createElement("div");
-      badges.className = "poster-badges";
-      if (movie.year) {
-        const yr = document.createElement("span");
-        yr.className = "pill";
-        yr.textContent = String(movie.year);
-        badges.appendChild(yr);
-      }
-      for (const qb of movie.quality_badges || []) {
-        const q = document.createElement("span");
-        q.className = "pill";
-        q.textContent = qb;
-        badges.appendChild(q);
-      }
-      if (movie.subtitles && movie.subtitles.length) {
-        const subPill = document.createElement("span");
-        subPill.className = "pill pill-accent";
-        subPill.textContent = `${movie.subtitles.length} CC`;
-        badges.appendChild(subPill);
-      }
-      poster.append(initials, badges);
+      poster.className = "poster";
+      poster.onclick = () => startPlay("movie", m.prefsKey, m, null);
+      const pt = document.createElement("div");
+      pt.className = "poster-title";
+      pt.textContent = m.title.slice(0, 2).toUpperCase();
+      const pills = document.createElement("div");
+      pills.className = "row-gap";
+      pills.innerHTML = (m.year ? `<span class="pill">${m.year}</span>` : "") + (m.subtitles.length ? `<span class="pill">${m.subtitles.length} CC</span>` : "");
+      poster.append(pt, pills);
 
       const body = document.createElement("div");
       body.className = "card-body";
-
-      const titleEl = document.createElement("div");
-      titleEl.className = "card-title";
-      titleEl.textContent = movie.title;
-      titleEl.addEventListener("click", () => playMovie(movie));
-
-      const subEl = document.createElement("div");
-      subEl.className = "card-sub";
-      subEl.textContent = `${movie.ext.replace(".", "").toUpperCase()} · ${formatBytes(movie.size)}${mState.watched ? " · ✓ Watched" : ""}`;
+      const title = document.createElement("div");
+      title.className = "card-title";
+      title.textContent = m.title;
+      title.onclick = poster.onclick;
 
       const actions = document.createElement("div");
-      actions.className = "card-actions";
+      actions.className = "row-gap";
+      const play = document.createElement("button");
+      play.className = "btn primary small";
+      play.textContent = "▶ Play";
+      play.style.flex = "1";
+      play.onclick = poster.onclick;
+      const move = document.createElement("button");
+      move.className = "btn small";
+      move.textContent = "→ TV";
+      move.onclick = () => reclassify([m], "tv");
+      actions.append(play, move);
 
-      const playBtn = document.createElement("button");
-      playBtn.className = "btn btn-primary btn-sm";
-      playBtn.style.flex = "1";
-      playBtn.textContent = mState.position > 15 && !mState.watched ? `Resume ${formatTime(mState.position)}` : "▶ Play";
-      playBtn.addEventListener("click", () => playMovie(movie));
-
-      const moveBtn = document.createElement("button");
-      moveBtn.className = "btn btn-ghost btn-sm";
-      moveBtn.title = "Move to TV Shows";
-      moveBtn.textContent = "→ TV";
-      moveBtn.addEventListener("click", () => reclassifyMovie(movie, "tv"));
-
-      actions.append(playBtn, moveBtn);
-      body.append(titleEl, subEl, actions);
+      body.append(title, actions);
       card.append(poster, body);
-      el.moviesGrid.appendChild(card);
+      grid.appendChild(card);
     }
   }
 
-  async function reclassifyShowItems(show, targetType) {
-    for (const season of show.seasons) {
-      for (const ep of season.episodes) {
-        const key = `${ep.root_id}/${ep.rel_path}`;
-        if (ep.sourceKind === "disk") {
-          await apiJson("/api/override", { method: "POST", body: JSON.stringify({ item_key: key, force_type: targetType }) });
-        } else {
-          state.browserOverrides.set(key, targetType);
-        }
-      }
+  async function reclassify(items, targetType) {
+    let browserChanged = false;
+    for (const it of items) {
+      const key = `${it.root_id}/${it.rel_path}`;
+      if (it.src === "disk") await api("/api/override", { item_key: key, force_type: targetType });
+      else { state.overrides.set(key, targetType); browserChanged = true; }
     }
-    await refreshDiskLibrary();
-    state.section = targetType === "movie" ? "movies" : "tv";
+    if (browserChanged) await saveSessionToPython();
+    await refreshDisk();
+    state.tab = targetType === "tv" ? "tv" : "movies";
     state.view = "grid";
-    await rebuildAndRender();
-    showToast(`Moved "${show.title}" to ${targetType === "movie" ? "Movies" : "TV Shows"}.`, "success");
+    await rebuildLibrary();
   }
 
-  async function reclassifyMovie(movie, targetType) {
-    const key = `${movie.root_id}/${movie.rel_path}`;
-    if (movie.sourceKind === "disk") {
-      await apiJson("/api/override", { method: "POST", body: JSON.stringify({ item_key: key, force_type: targetType }) });
-      await refreshDiskLibrary();
-    } else {
-      state.browserOverrides.set(key, targetType);
-    }
-    state.section = targetType === "tv" ? "tv" : "movies";
-    state.view = "grid";
-    await rebuildAndRender();
-    showToast(`Moved "${movie.title}" to ${targetType === "tv" ? "TV Shows" : "Movies"}.`, "success");
+  // ---------- Permission Unlock & Playback ----------
+  async function resolveHandlePath(dirHandle, relPath) {
+    const parts = relPath.split("/").filter(Boolean);
+    let cur = dirHandle;
+    for (let i = 0; i < parts.length - 1; i++) cur = await cur.getDirectoryHandle(parts[i]);
+    return await cur.getFileHandle(parts[parts.length - 1]);
   }
 
-  // ---------- Video Playback & Episode Navigation ----------
-  function getAdjacentEpisodes(show, currentEp) {
-    const flat = [];
-    for (const s of show.seasons || []) {
-      for (const ep of s.episodes || []) {
-        flat.push(ep);
+  async function ensurePlayable(item) {
+    if (item.src === "disk") return true;
+    const acc = state.files.get(item.id);
+    if (acc && !acc.needsPermission && (acc.fileObj || acc.fileHandle)) return true;
+
+    const root = state.browserRoots.find((r) => r.rootId === item.root_id);
+    if (root?.dirHandle) {
+      let perm = await root.dirHandle.requestPermission({ mode: "readwrite" }).catch(() => "denied");
+      if (perm !== "granted") perm = await root.dirHandle.requestPermission({ mode: "read" }).catch(() => "denied");
+      if (perm !== "granted") throw new Error("Browser permission was denied.");
+
+      const fh = await resolveHandlePath(root.dirHandle, item.rel_path);
+      state.files.set(item.id, { fileHandle: fh, fileObj: null, rootId: root.rootId, relPath: item.rel_path });
+      for (const sub of item.subtitles || []) {
+        const sh = await resolveHandlePath(root.dirHandle, sub.rel_path).catch(() => null);
+        if (sh) state.files.set(sub.id, { fileHandle: sh, fileObj: null, rootId: root.rootId, relPath: sub.rel_path });
       }
+      root.needsPermission = false;
+      walkDirHandle(root.dirHandle, root.rootId, root.rootName, "", "auto", []).then((entries) => {
+        root.entries = entries;
+        idbSave(root);
+        saveSessionToPython();
+      }).catch(() => {});
+      return true;
     }
-    const idx = flat.findIndex((e) => e.id === currentEp.id);
-    return {
-      prevEp: idx > 0 ? flat[idx - 1] : null,
-      nextEp: idx >= 0 && idx < flat.length - 1 ? flat[idx + 1] : null,
-    };
+    if (acc?.fileHandle) {
+      const perm = await acc.fileHandle.requestPermission({ mode: "read" }).catch(() => "denied");
+      if (perm === "granted") { acc.needsPermission = false; return true; }
+      throw new Error("Permission was denied for this file.");
+    }
+    throw new Error("This file was restored from a session snapshot. Re-drop the folder or Link Local Path to play.");
   }
 
-  async function playEpisode(show, ep, { openPrefs = false } = {}) {
-    const { prevEp, nextEp } = getAdjacentEpisodes(show, ep);
-    await startPlayback({
-      type: "episode",
-      showKey: show.key,
-      prefsKey: show.key,
-      item: ep,
-      show,
-      prevEp,
-      nextEp,
-      openPrefs,
-    });
-  }
-
-  async function playMovie(movie, { openPrefs = false } = {}) {
-    await startPlayback({
-      type: "movie",
-      showKey: null,
-      prefsKey: movie.prefsKey || `movie::${movie.id}`,
-      item: movie,
-      show: null,
-      prevEp: null,
-      nextEp: null,
-      openPrefs,
-    });
-  }
-
-  async function startPlayback(mediaContext) {
-    cancelUpNext();
-    stopCueLoop();
-    state.currentMedia = mediaContext;
-    state.customSubTrack = null;
-    state.activeCues = [];
-    state.lastCueRenderSig = "";
-    renderSubtitlesAtTime(0);
-
-    el.videoErrorOverlay.classList.add("hidden");
-    state.view = "player";
-    renderMain();
-
-    if (mediaContext.openPrefs) {
-      togglePrefsDrawer(true);
-    }
-
-    const { type, item, show, prevEp, nextEp, prefsKey } = mediaContext;
-    const prefs = getPrefsForKey(prefsKey, show ? show.title : item.title);
-
-    // Update Now Playing header + prev/next buttons
-    if (type === "episode") {
-      el.npKicker.textContent = `${show.title} · ${item.episode_code}`;
-      el.npTitle.textContent = item.title;
-      el.ctrlPrev.classList.toggle("hidden", !prevEp);
-      el.ctrlNext.classList.toggle("hidden", !nextEp);
-      el.btnNpPrev.classList.toggle("hidden", !prevEp);
-      el.btnNpNext.classList.toggle("hidden", !nextEp);
-      prefs.playback.last_episode_key = item.episode_code;
-      storeLocalBackupPrefs(prefsKey, prefs);
-    } else {
-      el.npKicker.textContent = item.year ? `Discrete Movie · ${item.year}` : "Discrete Movie";
-      el.npTitle.textContent = item.title;
-      el.ctrlPrev.classList.add("hidden");
-      el.ctrlNext.classList.add("hidden");
-      el.btnNpPrev.classList.add("hidden");
-      el.btnNpNext.classList.add("hidden");
-    }
-
-    // Revoke previous object URL
-    if (state.currentObjectUrl) {
-      URL.revokeObjectURL(state.currentObjectUrl);
-      state.currentObjectUrl = null;
-    }
-
-    // Load video source
-    try {
-      if (item.sourceKind === "disk") {
-        el.video.src = `/api/stream?id=${encodeURIComponent(item.id)}`;
-      } else {
-        const file = await readBrowserFileObject(item.id);
-        if (!file) {
-          throw new Error("File access expired. Click 'Reconnect Folder Access' in the sidebar.");
-        }
-        state.currentObjectUrl = URL.createObjectURL(file);
-        el.video.src = state.currentObjectUrl;
-      }
-    } catch (err) {
-      el.videoErrorMsg.textContent = err.message;
-      el.videoErrorOverlay.classList.remove("hidden");
-      return;
-    }
-
-    el.video.playbackRate = SPEED_STEPS[state.speedIndex];
-
-    // Resume saved position if applicable
-    const epProgKey = type === "episode" ? item.episode_code : "movie";
-    const savedEpState = prefs.playback?.episodes?.[epProgKey];
-    const onMetadata = () => {
-      if (savedEpState && savedEpState.position > 5 && !savedEpState.watched) {
-        if (!el.video.duration || savedEpState.position < el.video.duration - 15) {
-          el.video.currentTime = savedEpState.position;
-        }
-      }
-      el.video.removeEventListener("loadedmetadata", onMetadata);
-    };
-    el.video.addEventListener("loadedmetadata", onMetadata);
-
-    // Populate subtitle preferences controls & select matching subtitle track
-    populatePrefsPanel();
-    await applyShowPreferredSubtitle();
-    applySubtitleStyleToDOM();
-
-    try {
-      await el.video.play();
-    } catch (_) {
-      // Autoplay might be blocked if initiated programmatically; controls stay visible
-    }
-    showControlsTemporarily();
-    startCueLoop();
-  }
-
-  // ---------- Subtitle Matching, Parsing & Custom Cue Rendering ----------
-  function scoreSubtitleTrack(sub, prefs) {
-    const prefLang = (prefs.subtitles?.preferred_language || "auto").toLowerCase();
-    const prefPattern = (prefs.subtitles?.preferred_label_pattern || "").toLowerCase();
-    let score = 0;
-
-    if (prefLang === "auto") {
-      // Prefer English or non-forced first track
-      if (sub.language === "en") score += 40;
-      if (!sub.is_forced) score += 20;
-      if (!sub.is_sdh) score += 5;
-      return score;
-    }
-
-    if (prefLang.includes(":forced")) {
-      const baseLang = prefLang.split(":")[0];
-      if (sub.language === baseLang) score += 50;
-      if (sub.is_forced) score += 30;
-    } else if (prefLang.includes(":sdh")) {
-      const baseLang = prefLang.split(":")[0];
-      if (sub.language === baseLang) score += 50;
-      if (sub.is_sdh) score += 30;
-    } else {
-      if (sub.language === prefLang) score += 60;
-      if (!sub.is_forced) score += 15;
-    }
-
-    if (prefPattern && (sub.label || "").toLowerCase().includes(prefPattern)) {
-      score += 25;
-    }
-    return score;
-  }
-
-  async function applyShowPreferredSubtitle() {
-    const ctx = state.currentMedia;
-    if (!ctx) return;
-    const prefs = getPrefsForKey(ctx.prefsKey, ctx.show ? ctx.show.title : ctx.item.title);
-    const tracks = ctx.item.subtitles || [];
-
-    if (!prefs.subtitles?.enabled || !tracks.length) {
-      state.activeTrackId = "";
-      state.activeCues = [];
-      el.subTrackSelect.value = "";
-      updateSubsToggleButton();
-      renderSubtitlesAtTime(el.video.currentTime || 0);
-      return;
-    }
-
-    const sorted = [...tracks].sort((a, b) => scoreSubtitleTrack(b, prefs) - scoreSubtitleTrack(a, prefs));
-    await selectSubtitleTrack(sorted[0].id);
-  }
-
-  async function selectSubtitleTrack(trackId) {
-    state.activeTrackId = trackId || "";
-    el.subTrackSelect.value = state.activeTrackId;
-    updateSubsToggleButton();
-
-    if (!trackId) {
-      state.activeCues = [];
-      state.lastCueRenderSig = "";
-      renderSubtitlesAtTime(el.video.currentTime || 0);
-      return;
-    }
-
-    if (trackId === "__custom__" && state.customSubTrack) {
-      state.activeCues = state.customSubTrack.cues;
-      state.lastCueRenderSig = "";
-      renderSubtitlesAtTime(el.video.currentTime || 0);
-      return;
-    }
-
-    if (state.cueCache.has(trackId)) {
-      state.activeCues = state.cueCache.get(trackId).cues;
-      state.lastCueRenderSig = "";
-      renderSubtitlesAtTime(el.video.currentTime || 0);
-      return;
-    }
-
-    const ctx = state.currentMedia;
-    const track = (ctx?.item?.subtitles || []).find((s) => s.id === trackId);
-    if (!track) return;
-
-    try {
-      let parsed;
-      if (ctx.item.sourceKind === "disk") {
-        parsed = await apiJson(`/api/subtitles/cues?id=${encodeURIComponent(trackId)}`);
-      } else {
-        const file = await readBrowserFileObject(trackId);
-        if (!file) throw new Error("Subtitle file handle missing");
-        const buf = await file.arrayBuffer();
-        const b64 = arrayBufferToBase64(buf);
-        parsed = await apiJson("/api/subtitles/parse", {
-          method: "POST",
-          body: JSON.stringify({ filename: track.name, content_base64: b64 }),
-        });
-      }
-      state.cueCache.set(trackId, parsed);
-      if (state.activeTrackId === trackId) {
-        state.activeCues = parsed.cues || [];
-        state.lastCueRenderSig = "";
-        renderSubtitlesAtTime(el.video.currentTime || 0);
-      }
-    } catch (err) {
-      showToast(`Could not load subtitle "${track.name}": ${err.message}`, "error");
-    }
-  }
-
-  function updateSubsToggleButton() {
-    const active = Boolean(state.activeTrackId);
-    el.ctrlSubsToggle.classList.toggle("active", active);
-  }
-
-  function buildSafeCueFragment(cueHtml) {
-    // Allow strictly <i>, <b>, <u> tags produced by subtitles.py sanitizer; strip everything else safely.
-    const frag = document.createDocumentFragment();
-    const parts = cueHtml.split(/(<\/?(?:i|b|u)>)/gi);
-    let stack = [frag];
-    for (const part of parts) {
-      if (!part) continue;
-      const lower = part.toLowerCase();
-      if (lower === "<i>" || lower === "<b>" || lower === "<u>") {
-        const tag = document.createElement(lower.slice(1, 2));
-        stack[stack.length - 1].appendChild(tag);
-        stack.push(tag);
-      } else if (lower === "</i>" || lower === "</b>" || lower === "</u>") {
-        if (stack.length > 1) stack.pop();
-      } else {
-        // Decode basic HTML entities safely via textarea/text node? Wait: subtitles.py uses html.escape(quote=False)
-        // Decode &lt; &gt; &amp; into literal text inside textContent!
-        const decoded = part.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-        stack[stack.length - 1].appendChild(document.createTextNode(decoded));
-      }
-    }
-    return frag;
-  }
-
-  function renderSubtitlesAtTime(videoTime) {
-    if (!state.activeTrackId || !state.activeCues.length) {
-      if (state.lastCueRenderSig !== "empty") {
-        el.subtitleLayerTop.replaceChildren();
-        el.subtitleLayerBottom.replaceChildren();
-        state.lastCueRenderSig = "empty";
-      }
-      return;
-    }
-
-    const ctx = state.currentMedia;
-    const prefs = ctx ? getPrefsForKey(ctx.prefsKey) : createDefaultPrefs();
-    const delay = Number(prefs.subtitles?.delay_seconds) || 0;
-    const style = prefs.subtitles?.style || {};
-    const adjTime = videoTime - delay;
-
-    const topCues = [];
-    const bottomCues = [];
-    for (let i = 0; i < state.activeCues.length; i += 1) {
-      const cue = state.activeCues[i];
-      if (cue.start <= adjTime && adjTime <= cue.end) {
-        if (cue.align === "top") topCues.push(cue);
-        else bottomCues.push(cue);
-      }
-    }
-
-    const sig = `${topCues.map((c) => `${c.start}:${c.text}`).join("|")}#${bottomCues.map((c) => `${c.start}:${c.text}`).join("|")}`;
-    if (sig === state.lastCueRenderSig) return;
-    state.lastCueRenderSig = sig;
-
-    const renderGroup = (container, cuesList) => {
-      container.replaceChildren();
-      for (const cue of cuesList) {
-        const span = document.createElement("div");
-        span.className = `subtitle-cue bg-${style.background || "pill"} edge-${style.edge_style || "shadow"}`;
-        span.style.fontSize = `${style.font_size_px || 26}px`;
-        span.style.fontFamily = FONT_FAMILIES[style.font_family || "sans"] || FONT_FAMILIES.sans;
-        span.style.color = style.color || "#ffffff";
-        span.appendChild(buildSafeCueFragment(cue.text));
-        container.appendChild(span);
-      }
-    };
-
-    renderGroup(el.subtitleLayerTop, topCues);
-    renderGroup(el.subtitleLayerBottom, bottomCues);
-  }
-
-  function applySubtitleStyleToDOM() {
-    const ctx = state.currentMedia;
-    if (!ctx) return;
-    const prefs = getPrefsForKey(ctx.prefsKey);
-    const pct = Number(prefs.subtitles?.style?.bottom_offset_pct) || 8;
-    el.subtitleLayerBottom.style.bottom = `${pct}%`;
-    state.lastCueRenderSig = "";
-    renderSubtitlesAtTime(el.video.currentTime || 0);
-  }
-
-  function startCueLoop() {
-    stopCueLoop();
-    const tick = () => {
-      if (state.view === "player") {
-        renderSubtitlesAtTime(el.video.currentTime || 0);
-        if (!el.video.paused && !el.video.ended) {
-          state.rafId = requestAnimationFrame(tick);
-        } else {
-          state.rafId = null;
-        }
-      }
-    };
-    state.rafId = requestAnimationFrame(tick);
-  }
-
-  function stopCueLoop() {
-    if (state.rafId !== null) {
-      cancelAnimationFrame(state.rafId);
-      state.rafId = null;
-    }
-  }
-
-  // ---------- Subtitle Preferences Panel & Saving Inside TV Show Folder ----------
-  function togglePrefsDrawer(forceOpen = null) {
-    const isOpen = !el.prefsPanel.classList.contains("hidden");
-    const nextOpen = forceOpen === null ? !isOpen : forceOpen;
-    el.prefsPanel.classList.toggle("hidden", !nextOpen);
-    el.playerLayout.classList.toggle("drawer-open", nextOpen);
-  }
-
-  function populatePrefsPanel() {
-    const ctx = state.currentMedia;
-    if (!ctx) return;
-    const isShow = ctx.type === "episode";
-    const targetObj = isShow ? ctx.show : ctx.item;
-    const prefs = getPrefsForKey(ctx.prefsKey, targetObj.title);
-    const subPrefs = prefs.subtitles;
-
-    el.prefsPanelTitle.textContent = isShow ? `Subtitle Prefs: ${ctx.show.title}` : "Movie Subtitle Prefs";
-
-    const writeMode = showCanWriteToFolder(targetObj);
-    const folderNames = isShow
-      ? (ctx.show.folder_refs || []).map((r) => r.folder_name).filter(Boolean).join(", ")
-      : ctx.item.folder_ref?.folder_name || "";
-
-    if (writeMode === "disk") {
-      el.prefsScopeBadge.textContent = `Writes directly to ${folderNames || "folder"}/${PREFS_FILENAME}`;
-      el.prefsFallbackActions.classList.add("hidden");
-      el.btnSavePrefsFolder.textContent = isShow ? "Save Preferences to Show Folder" : "Save Preferences to Folder";
-    } else if (writeMode === "fsa") {
-      el.prefsScopeBadge.textContent = `Saves directly into dropped folder "${folderNames}" (${PREFS_FILENAME})`;
-      el.prefsFallbackActions.classList.add("hidden");
-      el.btnSavePrefsFolder.textContent = isShow ? "Save Preferences to Show Folder" : "Save Preferences to Folder";
-    } else {
-      el.prefsScopeBadge.textContent = "Read-only browser session — link folder or download JSON";
-      el.prefsFallbackActions.classList.remove("hidden");
-      el.btnSavePrefsFolder.textContent = "Save to Session Cache";
-    }
-
-    // Track selector for current episode/movie
-    el.subTrackSelect.replaceChildren();
-    const offOpt = document.createElement("option");
-    offOpt.value = "";
-    offOpt.textContent = "Off (No subtitles)";
-    el.subTrackSelect.appendChild(offOpt);
-
-    for (const sub of ctx.item.subtitles || []) {
-      const opt = document.createElement("option");
-      opt.value = sub.id;
-      opt.textContent = `${sub.label} (.${sub.format}) — ${sub.name}`;
-      el.subTrackSelect.appendChild(opt);
-    }
-    if (state.customSubTrack) {
-      const opt = document.createElement("option");
-      opt.value = "__custom__";
-      opt.textContent = `Loaded: ${state.customSubTrack.label}`;
-      el.subTrackSelect.appendChild(opt);
-    }
-    el.subTrackSelect.value = state.activeTrackId;
-
-    // Preferred Language options gathered across ALL episodes of show (or movie tracks)
-    el.prefSubLang.replaceChildren();
-    const langChoices = new Map([["auto", "Auto (Best Match / English)"]]);
-    const pool = isShow
-      ? ctx.show.seasons.flatMap((s) => s.episodes.flatMap((e) => e.subtitles || []))
-      : ctx.item.subtitles || [];
-
-    for (const s of pool) {
-      const suffix = s.is_forced ? ":forced" : s.is_sdh ? ":sdh" : "";
-      const key = `${s.language}${suffix}`;
-      if (!langChoices.has(key)) {
-        langChoices.set(key, s.label);
-      }
-    }
-    for (const [val, label] of langChoices.entries()) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = label;
-      el.prefSubLang.appendChild(opt);
-    }
-    if (!langChoices.has(subPrefs.preferred_language)) {
-      const extra = document.createElement("option");
-      extra.value = subPrefs.preferred_language;
-      extra.textContent = subPrefs.preferred_language;
-      el.prefSubLang.appendChild(extra);
-    }
-    el.prefSubLang.value = subPrefs.preferred_language;
-
-    // Sync controls
-    el.prefSubEnabled.checked = subPrefs.enabled !== false;
-    el.prefSubDelayVal.textContent = `${subPrefs.delay_seconds >= 0 ? "+" : ""}${Number(subPrefs.delay_seconds).toFixed(1)}s`;
-    el.prefFontSize.value = String(subPrefs.style.font_size_px || 26);
-    el.prefFontSizeVal.textContent = `${subPrefs.style.font_size_px || 26}px`;
-    el.prefFontFamily.value = subPrefs.style.font_family || "sans";
-    el.prefBgStyle.value = subPrefs.style.background || "pill";
-    el.prefEdgeStyle.value = subPrefs.style.edge_style || "shadow";
-    el.prefBottomOffset.value = String(subPrefs.style.bottom_offset_pct || 8);
-    el.prefBottomOffsetVal.textContent = `${subPrefs.style.bottom_offset_pct || 8}%`;
-
-    const activeColor = (subPrefs.style.color || "#ffffff").toLowerCase();
-    for (const sw of el.prefColorSwatches.querySelectorAll(".swatch")) {
-      sw.classList.toggle("active", sw.dataset.color.toLowerCase() === activeColor);
-    }
-
-    el.prefsSaveStatus.textContent = "";
-  }
-
-  async function persistPreferences(interactive = false) {
-    const ctx = state.currentMedia;
-    if (!ctx) return;
-    const isShow = ctx.type === "episode";
-    const targetObj = isShow ? ctx.show : ctx.item;
-    const key = ctx.prefsKey;
-    const prefs = getPrefsForKey(key, targetObj.title);
-    prefs.updated_at = new Date().toISOString();
-
-    storeLocalBackupPrefs(key, prefs);
-
-    const refs = isShow
-      ? ctx.show.folder_refs || []
-      : ctx.item.folder_ref
-      ? [ctx.item.folder_ref]
-      : [];
-    const explicitDir = state.explicitDiskDirs.get(key) || null;
-    const matchedDisk = refs.map((r) => r.matched_disk_dir).find(Boolean) || null;
-
-    // 1. Try writing directly to FileSystemDirectoryHandle(s) if browser dropped with FSA
-    const browserSavedFolders = [];
-    for (const ref of refs) {
-      const dirHandle = await resolveShowDirectoryHandle(ref.root_id, ref.rel_dir || "");
-      if (!dirHandle) continue;
-      try {
-        let perm = await dirHandle.queryPermission({ mode: "readwrite" });
-        if (perm !== "granted" && interactive) {
-          perm = await dirHandle.requestPermission({ mode: "readwrite" });
-        }
+  async function unlockAllFolders() {
+    for (const r of state.browserRoots) {
+      if (!r.needsPermission) continue;
+      if (r.dirHandle) {
+        let perm = await r.dirHandle.requestPermission({ mode: "readwrite" }).catch(() => "denied");
+        if (perm !== "granted") perm = await r.dirHandle.requestPermission({ mode: "read" }).catch(() => "denied");
         if (perm === "granted") {
-          const fh = await dirHandle.getFileHandle(PREFS_FILENAME, { create: true });
-          const writable = await fh.createWritable();
-          await writable.write(JSON.stringify(prefs, null, 2));
-          await writable.close();
-          ref.prefs_file = { ...(ref.prefs_file || {}), name: PREFS_FILENAME };
-          browserSavedFolders.push(ref.folder_name || ref.rel_dir || "Show Folder");
+          r.entries = await walkDirHandle(r.dirHandle, r.rootId, r.rootName, "", "auto", []);
+          r.needsPermission = false;
+          await idbSave(r);
         }
-      } catch (err) {
-        if (interactive) {
-          showToast(`Could not write to folder "${ref.folder_name}": ${err.message}`, "error");
+      } else if (r.fileHandles) {
+        let locked = false;
+        for (const [id, fh] of Object.entries(r.fileHandles)) {
+          const p = await fh.requestPermission({ mode: "read" }).catch(() => "denied");
+          if (p === "granted") state.files.get(id).needsPermission = false;
+          else locked = true;
         }
+        r.needsPermission = locked;
       }
     }
+    await saveSessionToPython();
+    await rebuildLibrary();
+  }
 
-    // 2. Always sync with Python backend (and write to disk if linked/matched/explicit dir!)
-    let serverRes = { written_files: [] };
+  async function startPlay(type, key, item, show) {
+    let prevEp = null, nextEp = null;
+    if (type === "episode" && show) {
+      const flat = show.seasons.flatMap((s) => s.episodes);
+      const i = flat.findIndex((e) => e.id === item.id);
+      prevEp = i > 0 ? flat[i - 1] : null;
+      nextEp = i >= 0 && i < flat.length - 1 ? flat[i + 1] : null;
+    }
+
+    state.playing = { type, key, item, show, prevEp, nextEp };
+    state.customSub = null;
+    state.view = "player";
+    $("player-error").classList.add("hidden");
+    render();
+
+    $("np-kicker").textContent = type === "episode" ? `${show.title} · ${item.episode_code}` : "Movie";
+    $("np-title").textContent = item.title;
+    $("btn-prev-ep").classList.toggle("hidden", !prevEp);
+    $("btn-next-ep").classList.toggle("hidden", !nextEp);
+
+    if (state.videoUrl) { URL.revokeObjectURL(state.videoUrl); state.videoUrl = null; }
+
     try {
-      serverRes = await apiJson("/api/prefs/save", {
-        method: "POST",
-        body: JSON.stringify({
-          show_key: key,
-          prefs,
-          folder_refs: refs,
-          explicit_dir: explicitDir || matchedDisk,
-        }),
-      });
-    } catch (_) {}
-
-    const allDiskFiles = [...browserSavedFolders, ...(serverRes.written_files || [])];
-    if (allDiskFiles.length > 0) {
-      for (const ref of refs) {
-        if (!ref.prefs_file) {
-          ref.prefs_file = { name: PREFS_FILENAME };
-        }
+      await ensurePlayable(item);
+      if (item.src === "disk") {
+        $("video").src = `/api/stream?id=${encodeURIComponent(item.id)}`;
+      } else {
+        const acc = state.files.get(item.id);
+        const file = acc.fileObj || await acc.fileHandle.getFile();
+        state.videoUrl = URL.createObjectURL(file);
+        $("video").src = state.videoUrl;
       }
-      const msg = `Saved ${PREFS_FILENAME} in: ${allDiskFiles.join(", ")}`;
-      el.prefsSaveStatus.textContent = `✓ ${msg}`;
-      if (interactive) showToast(msg, "success");
-    } else if (interactive) {
-      const msg = "Saved to local browser & Python session cache.";
-      el.prefsSaveStatus.textContent = msg;
-      showToast(msg, "info");
+      await setupSubtitles();
+      $("video").play().catch(() => {});
+    } catch (err) {
+      $("player-error").textContent = err.message;
+      $("player-error").classList.remove("hidden");
     }
   }
 
-  function maybeAutoSavePrefs() {
-    if (el.prefAutoSave.checked) {
-      persistPreferences(false);
-    } else if (state.currentMedia) {
-      const key = state.currentMedia.prefsKey;
-      storeLocalBackupPrefs(key, getPrefsForKey(key));
-    }
+  // ---------- Subtitles & Saving Preferences in Show Folder ----------
+  function applySubtitleCss() {
+    const p = state.playing ? getPrefs(state.playing.key) : defaultPrefs();
+    document.documentElement.style.setProperty("--sub-size", `${p.subtitles.size || 22}px`);
+    document.documentElement.style.setProperty("--sub-color", p.subtitles.color || "#ffffff");
+    document.documentElement.style.setProperty("--sub-bg", p.subtitles.bg || "rgba(0, 0, 0, 0.72)");
   }
 
-  function savePlaybackProgress(force = false) {
-    const ctx = state.currentMedia;
-    if (!ctx || !el.video.duration) return;
-    const now = Date.now();
-    if (!force && now - state.lastProgressSaveTs < 4500) return;
-    state.lastProgressSaveTs = now;
+  async function loadTrackVtt(trackId) {
+    const video = $("video");
+    for (const old of video.querySelectorAll("track")) old.remove();
+    if (state.subUrl) { URL.revokeObjectURL(state.subUrl); state.subUrl = null; }
+    if (!trackId || !state.playing) return;
 
-    const prefs = getPrefsForKey(ctx.prefsKey, ctx.show ? ctx.show.title : ctx.item.title);
-    const epKey = ctx.type === "episode" ? ctx.item.episode_code : "movie";
-    const pos = el.video.currentTime || 0;
-    const dur = el.video.duration || 0;
-    const watched = dur > 0 && (pos / dur >= 0.9 || dur - pos <= 25);
+    const p = getPrefs(state.playing.key);
+    const delay = Number(p.subtitles.delay) || 0;
+    let srcUrl = "";
 
-    prefs.playback.episodes[epKey] = {
-      position: Math.round(pos * 10) / 10,
-      duration: Math.round(dur * 10) / 10,
-      watched,
-    };
-    if (ctx.type === "episode") {
-      prefs.playback.last_episode_key = epKey;
-    }
-
-    storeLocalBackupPrefs(ctx.prefsKey, prefs);
-    if (force && el.prefAutoSave.checked) {
-      persistPreferences(false);
-    }
-  }
-
-  // ---------- Player Controls & Keyboard Shortcuts ----------
-  function showControlsTemporarily() {
-    el.videoContainer.classList.add("controls-visible");
-    el.videoContainer.classList.remove("idle-cursor");
-    clearTimeout(state.controlsHideTimer);
-    if (!el.video.paused && !el.video.ended) {
-      state.controlsHideTimer = setTimeout(() => {
-        el.videoContainer.classList.remove("controls-visible");
-        if (document.fullscreenElement === el.videoContainer) {
-          el.videoContainer.classList.add("idle-cursor");
-        }
-      }, 2600);
-    }
-  }
-
-  let feedbackTimer = null;
-  function flashCenterFeedback(text) {
-    el.centerFeedback.textContent = text;
-    el.centerFeedback.classList.remove("hidden");
-    clearTimeout(feedbackTimer);
-    feedbackTimer = setTimeout(() => el.centerFeedback.classList.add("hidden"), 900);
-  }
-
-  function togglePlayPause() {
-    if (!el.video.src) return;
-    if (el.video.paused || el.video.ended) {
-      el.video.play().catch(() => {});
-      flashCenterFeedback("▶ Play");
+    if (trackId === "__custom__" && state.customSub) {
+      const res = await api("/api/subtitles.vtt", { filename: state.customSub.name, content_base64: state.customSub.base64, delay });
+      state.subUrl = URL.createObjectURL(new Blob([res.vtt], { type: "text/vtt" }));
+      srcUrl = state.subUrl;
+    } else if (state.playing.item.src === "disk") {
+      srcUrl = `/api/subtitles.vtt?id=${encodeURIComponent(trackId)}&delay=${delay}`;
     } else {
-      el.video.pause();
-      flashCenterFeedback("⏸ Pause");
+      const sub = (state.playing.item.subtitles || []).find((s) => s.id === trackId);
+      const acc = state.files.get(trackId);
+      const file = acc?.fileObj || (acc?.fileHandle && await acc.fileHandle.getFile().catch(() => null));
+      if (!sub || !file) return;
+      const res = await api("/api/subtitles.vtt", { filename: sub.name, content_base64: toBase64(await file.arrayBuffer()), delay });
+      state.subUrl = URL.createObjectURL(new Blob([res.vtt], { type: "text/vtt" }));
+      srcUrl = state.subUrl;
     }
-    showControlsTemporarily();
+
+    const track = document.createElement("track");
+    track.kind = "subtitles";
+    track.label = "Subtitles";
+    track.default = true;
+    track.src = srcUrl;
+    video.appendChild(track);
+    track.track.mode = "showing";
   }
 
-  function seekRelative(delta) {
-    if (!el.video.duration) return;
-    el.video.currentTime = Math.max(0, Math.min(el.video.duration, el.video.currentTime + delta));
-    flashCenterFeedback(delta > 0 ? `+${delta}s` : `${delta}s`);
-    renderSubtitlesAtTime(el.video.currentTime);
-    showControlsTemporarily();
-  }
+  async function setupSubtitles() {
+    const { type, key, item, show } = state.playing;
+    const p = getPrefs(key, show ? show.title : item.title);
+    const subs = item.subtitles || [];
 
-  function adjustSubtitleDelay(delta, reset = false) {
-    if (!state.currentMedia) return;
-    const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-    const cur = Number(prefs.subtitles.delay_seconds) || 0;
-    const next = reset ? 0.0 : Math.round((cur + delta) * 10) / 10;
-    prefs.subtitles.delay_seconds = Math.max(-30, Math.min(30, next));
-    el.prefSubDelayVal.textContent = `${prefs.subtitles.delay_seconds >= 0 ? "+" : ""}${prefs.subtitles.delay_seconds.toFixed(1)}s`;
-    renderSubtitlesAtTime(el.video.currentTime || 0);
-    flashCenterFeedback(`Sub Delay: ${el.prefSubDelayVal.textContent}`);
-    maybeAutoSavePrefs();
-  }
+    $("prefs-heading").textContent = type === "episode" ? `Subtitle Prefs: ${show.title}` : "Subtitle Prefs";
+    $("prefs-scope").textContent = type === "episode" ? "Saved inside this TV show folder (vplayer_prefs.json)" : "";
+    $("prefs-status").textContent = "";
 
-  function toggleSubtitlesQuick() {
-    if (!state.currentMedia) return;
-    const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-    if (state.activeTrackId) {
-      prefs.subtitles.enabled = false;
-      el.prefSubEnabled.checked = false;
-      selectSubtitleTrack("");
-      flashCenterFeedback("Subtitles: Off");
-    } else {
-      prefs.subtitles.enabled = true;
-      el.prefSubEnabled.checked = true;
-      applyShowPreferredSubtitle();
-      flashCenterFeedback("Subtitles: On");
+    const selTrack = $("sel-track");
+    selTrack.replaceChildren(new Option("Off", ""));
+    for (const s of subs) selTrack.add(new Option(`${s.label} (${s.name})`, s.id));
+    if (state.customSub) selTrack.add(new Option(`Loaded: ${state.customSub.name}`, "__custom__"));
+
+    const selLang = $("sel-lang");
+    selLang.replaceChildren(new Option("Auto (Best Match)", "auto"));
+    const pool = type === "episode" ? show.seasons.flatMap((sn) => sn.episodes.flatMap((e) => e.subtitles)) : subs;
+    const seen = new Set(["auto"]);
+    for (const s of pool) {
+      if (!seen.has(s.language)) { seen.add(s.language); selLang.add(new Option(s.label, s.language)); }
     }
-    maybeAutoSavePrefs();
+
+    $("chk-sub-enabled").checked = p.subtitles.enabled !== false;
+    selLang.value = seen.has(p.subtitles.language) ? p.subtitles.language : "auto";
+    $("lbl-delay").textContent = `${p.subtitles.delay >= 0 ? "+" : ""}${Number(p.subtitles.delay).toFixed(1)}s`;
+    $("rng-size").value = p.subtitles.size || 22;
+    $("lbl-size").textContent = `${p.subtitles.size || 22}px`;
+    $("sel-color").value = p.subtitles.color || "#ffffff";
+    $("sel-bg").value = p.subtitles.bg || "rgba(0, 0, 0, 0.72)";
+    applySubtitleCss();
+
+    // Auto-select matching track
+    let chosen = "";
+    if (p.subtitles.enabled && subs.length) {
+      const match = subs.find((s) => s.language === p.subtitles.language && !s.is_forced)
+        || subs.find((s) => s.language === p.subtitles.language)
+        || subs.find((s) => s.language === "en" && !s.is_forced)
+        || subs[0];
+      chosen = match.id;
+    }
+    selTrack.value = chosen;
+    await loadTrackVtt(chosen);
+
+    const refs = type === "episode" ? show.folder_refs : (item.folder_ref ? [item.folder_ref] : []);
+    const hasDir = refs.some((r) => r.root_id.startsWith("disk_") || state.browserRoots.find((b) => b.rootId === r.root_id)?.dirHandle) || state.explicitDirs.has(key);
+    $("btn-bind-folder").classList.toggle("hidden", hasDir);
   }
 
-  function startUpNextCountdown(nextEp, show) {
-    cancelUpNext();
-    state.upNextSeconds = 5;
-    el.upNextCountdown.textContent = "5";
-    el.upNextTitle.textContent = `${nextEp.episode_code} — ${nextEp.title}`;
-    el.upNextOverlay.classList.remove("hidden");
+  async function savePrefsToShowFolder() {
+    if (!state.playing) return;
+    const { type, key, item, show } = state.playing;
+    const p = getPrefs(key, show ? show.title : item.title);
+    localStorage.setItem(`vp_prefs::${key}`, JSON.stringify(p));
 
-    state.upNextTimer = setInterval(() => {
-      state.upNextSeconds -= 1;
-      el.upNextCountdown.textContent = String(Math.max(0, state.upNextSeconds));
-      if (state.upNextSeconds <= 0) {
-        cancelUpNext();
-        playEpisode(show, nextEp);
+    const refs = type === "episode" ? (show.folder_refs || []) : (item.folder_ref ? [item.folder_ref] : []);
+    const savedAt = [];
+
+    // 1. Write directly into dropped browser folder handle if available
+    for (const ref of refs) {
+      const root = state.browserRoots.find((r) => r.rootId === ref.root_id);
+      if (!root?.dirHandle) continue;
+      let targetDir = root.dirHandle;
+      for (const part of (ref.rel_dir || "").split("/").filter(Boolean)) {
+        targetDir = await targetDir.getDirectoryHandle(part).catch(() => null);
+        if (!targetDir) break;
       }
-    }, 1000);
-  }
-
-  function cancelUpNext() {
-    if (state.upNextTimer) {
-      clearInterval(state.upNextTimer);
-      state.upNextTimer = null;
+      if (!targetDir) continue;
+      const perm = await targetDir.requestPermission({ mode: "readwrite" }).catch(() => "denied");
+      if (perm === "granted") {
+        const fh = await targetDir.getFileHandle(PREFS_FILE, { create: true });
+        const w = await fh.createWritable();
+        await w.write(JSON.stringify(p, null, 2));
+        await w.close();
+        ref.prefs_file = { name: PREFS_FILE };
+        savedAt.push(ref.folder_name || root.rootName);
+      }
     }
-    el.upNextOverlay.classList.add("hidden");
+
+    // 2. Also save via Python (writes directly to disk if folder is Python-linked/bound!)
+    const res = await api("/api/prefs", {
+      key, prefs: p, folder_refs: refs, explicit_dir: state.explicitDirs.get(key) || null,
+    }).catch(() => ({ written_files: [] }));
+    savedAt.push(...(res.written_files || []));
+
+    $("prefs-status").textContent = savedAt.length
+      ? `✓ Saved ${PREFS_FILE} inside: ${savedAt.join(", ")}`
+      : "Saved in app cache (link folder via Python to write JSON into folder).";
   }
 
-  // ---------- Event Wiring ----------
+  // ---------- Events & Startup ----------
   function bindEvents() {
-    // Navigation
-    el.navTv.addEventListener("click", () => {
-      state.section = "tv";
-      state.view = "grid";
-      renderSidebar();
-      renderMain();
-    });
-    el.navMovies.addEventListener("click", () => {
-      state.section = "movies";
-      state.view = "grid";
-      renderSidebar();
-      renderMain();
-    });
-    el.btnBackToGrid.addEventListener("click", () => {
+    $("tab-tv").onclick = () => { state.tab = "tv"; state.view = "grid"; render(); };
+    $("tab-movies").onclick = () => { state.tab = "movies"; state.view = "grid"; render(); };
+    $("btn-back").onclick = () => {
       if (state.view === "player") {
-        savePlaybackProgress(true);
-        el.video.pause();
-        stopCueLoop();
-        cancelUpNext();
-        state.view = state.currentMedia?.type === "episode" ? "show-detail" : "grid";
+        $("video").pause();
+        state.view = state.playing?.type === "episode" ? "show" : "grid";
       } else {
         state.view = "grid";
       }
-      renderMain();
-    });
-
-    el.searchInput.addEventListener("input", () => {
-      state.searchQuery = el.searchInput.value;
-      if (state.view === "player") state.view = "grid";
-      renderMain();
-    });
-
-    // Folder & File Pickers
-    el.btnPickBrowserFolder.addEventListener("click", pickFolderViaBrowser);
-    el.heroPickFolder.addEventListener("click", pickFolderViaBrowser);
-    el.btnPickFiles.addEventListener("click", () => el.inputFiles.click());
-
-    el.inputFolder.addEventListener("change", async (e) => {
-      const files = [...(e.target.files || [])];
-      e.target.value = "";
-      if (!files.length) return;
-      const n = ingestFlatFileList(files, "auto");
-      if (n) {
-        await rebuildAndRender({ autoSwitchSection: true });
-        showToast(`Loaded ${n} file(s).`, "success");
-      }
-    });
-
-    el.inputFiles.addEventListener("change", async (e) => {
-      const files = [...(e.target.files || [])];
-      e.target.value = "";
-      if (!files.length) return;
-      const n = ingestFlatFileList(files, "auto");
-      if (n) {
-        await rebuildAndRender({ autoSwitchSection: true });
-        showToast(`Added ${n} file(s).`, "success");
-      }
-    });
-
-    // Reconnect & Clear Dropped Browser Handles
-    el.btnReconnectAll.addEventListener("click", async () => {
-      let restored = 0;
-      for (const broot of state.browserRoots) {
-        if (!broot.dirHandle) continue;
-        try {
-          const perm = await broot.dirHandle.requestPermission({ mode: "readwrite" });
-          if (perm === "granted") {
-            broot.entries = await walkDirectoryHandle(broot.dirHandle, broot.rootId, broot.rootName, "", "auto", []);
-            broot.needsPermission = false;
-            restored += 1;
-          }
-        } catch (_) {}
-      }
-      await rebuildAndRender();
-      if (restored) showToast(`Reconnected ${restored} folder(s).`, "success");
-    });
-
-    el.btnClearDropped.addEventListener("click", async () => {
-      state.browserRoots = [];
-      state.fileAccessMap.clear();
-      state.dirHandleCache.clear();
-      await clearHandlesIdb();
-      await rebuildAndRender();
-      showToast("Cleared dropped browser folders.", "info");
-    });
-
-    // Link Local Folder Modal (Python)
-    const openLinkModal = () => {
-      el.linkModalError.classList.add("hidden");
-      el.linkModal.classList.remove("hidden");
-      el.inputLinkPath.focus();
+      render();
     };
-    const closeLinkModal = () => el.linkModal.classList.add("hidden");
+    $("search-box").oninput = () => { if (state.view === "player") state.view = "grid"; render(); };
 
-    el.btnOpenLinkModal.addEventListener("click", openLinkModal);
-    el.heroLinkPath.addEventListener("click", openLinkModal);
-    el.btnCloseLinkModal.addEventListener("click", closeLinkModal);
-    el.btnCancelLinkModal.addEventListener("click", closeLinkModal);
-
-    el.btnNativeBrowse.addEventListener("click", async () => {
-      el.linkModalError.classList.add("hidden");
-      try {
-        const res = await apiJson("/api/library/pick-folder", {
-          method: "POST",
-          body: JSON.stringify({ mode: "link" }),
-        });
-        if (!res.cancelled) {
-          state.diskLibrary = res;
-          await refreshDiskLibrary();
-          await rebuildAndRender({ autoSwitchSection: true });
-          closeLinkModal();
-          showToast(`Linked folder "${res.linked?.path || ""}"`, "success");
+    const pickFolder = async () => {
+      if (window.showDirectoryPicker) {
+        const dir = await window.showDirectoryPicker({ mode: "readwrite" }).catch(() => null);
+        if (dir && await addDirHandle(dir)) {
+          await saveSessionToPython();
+          await rebuildLibrary(true);
         }
-      } catch (err) {
-        el.linkModalError.textContent = err.message;
-        el.linkModalError.classList.remove("hidden");
+      } else {
+        $("input-folder").click();
       }
-    });
+    };
+    $("btn-pick-folder").onclick = pickFolder;
+    $("hero-folder").onclick = pickFolder;
+    $("btn-pick-files").onclick = () => $("input-files").click();
+    $("input-folder").onchange = (e) => { if (e.target.files.length) ingestFileList([...e.target.files]); e.target.value = ""; };
+    $("input-files").onchange = (e) => { if (e.target.files.length) ingestFileList([...e.target.files]); e.target.value = ""; };
 
-    el.btnConfirmLinkPath.addEventListener("click", async () => {
-      const pathVal = el.inputLinkPath.value.trim();
-      if (!pathVal) {
-        el.linkModalError.textContent = "Please enter a local folder path.";
-        el.linkModalError.classList.remove("hidden");
-        return;
-      }
-      el.linkModalError.classList.add("hidden");
+    $("btn-unlock-sidebar").onclick = unlockAllFolders;
+    $("btn-banner-unlock").onclick = unlockAllFolders;
+    $("btn-clear-dropped").onclick = async () => {
+      state.browserRoots = [];
+      state.files.clear();
+      state.overrides.clear();
+      const db = await openDB().catch(() => null);
+      if (db) await new Promise((r) => { const tx = db.transaction("roots", "readwrite"); tx.objectStore("roots").clear(); tx.oncomplete = r; });
+      await saveSessionToPython();
+      await rebuildLibrary();
+    };
+
+    const openLink = () => { $("link-error").textContent = ""; $("link-modal").classList.remove("hidden"); };
+    $("btn-link-path").onclick = openLink;
+    $("hero-link").onclick = openLink;
+    $("btn-banner-link").onclick = openLink;
+    $("btn-cancel-link").onclick = () => $("link-modal").classList.add("hidden");
+    $("btn-browse-native").onclick = async () => {
       try {
-        await apiJson("/api/library/link", {
-          method: "POST",
-          body: JSON.stringify({ path: pathVal }),
-        });
-        await refreshDiskLibrary();
-        await rebuildAndRender({ autoSwitchSection: true });
-        el.inputLinkPath.value = "";
-        closeLinkModal();
-        showToast("Linked local folder.", "success");
-      } catch (err) {
-        el.linkModalError.textContent = err.message;
-        el.linkModalError.classList.remove("hidden");
-      }
-    });
+        const res = await api("/api/pick-folder", { mode: "link" });
+        if (!res.cancelled) {
+          await refreshDisk();
+          await rebuildLibrary(true);
+          $("link-modal").classList.add("hidden");
+        }
+      } catch (err) { $("link-error").textContent = err.message; }
+    };
+    $("btn-confirm-link").onclick = async () => {
+      try {
+        await api("/api/add-folder", { path: $("inp-path").value.trim() });
+        await refreshDisk();
+        await rebuildLibrary(true);
+        $("inp-path").value = "";
+        $("link-modal").classList.add("hidden");
+      } catch (err) { $("link-error").textContent = err.message; }
+    };
 
-    // Global Drag & Drop
+    // Drag & drop anywhere
     window.addEventListener("dragenter", (e) => {
-      if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+      if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
       state.dragDepth += 1;
-      el.dragOverlay.classList.remove("hidden");
+      $("drop-overlay").classList.remove("hidden");
     });
-
     window.addEventListener("dragover", (e) => {
-      if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+      if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
-      e.dataTransfer.dropEffect = "copy";
-      const zone = e.target.closest?.(".drag-zone");
-      for (const z of el.dragOverlay.querySelectorAll(".drag-zone")) {
-        z.classList.toggle("hover-active", z === zone);
-      }
+      const z = e.target.closest?.(".drop-zone");
+      document.querySelectorAll(".drop-zone").forEach((el) => el.classList.toggle("active", el === z));
     });
-
     window.addEventListener("dragleave", (e) => {
-      if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+      if (!e.dataTransfer?.types.includes("Files")) return;
       state.dragDepth = Math.max(0, state.dragDepth - 1);
-      const leftWindow =
-        !e.relatedTarget ||
-        e.clientX <= 0 ||
-        e.clientY <= 0 ||
-        e.clientX >= window.innerWidth ||
-        e.clientY >= window.innerHeight;
-      if (state.dragDepth === 0 || leftWindow) {
+      if (state.dragDepth === 0 || !e.relatedTarget) {
         state.dragDepth = 0;
-        el.dragOverlay.classList.add("hidden");
+        $("drop-overlay").classList.add("hidden");
       }
     });
-
-    window.addEventListener("dragend", () => {
-      state.dragDepth = 0;
-      el.dragOverlay.classList.add("hidden");
-    });
-
     window.addEventListener("drop", async (e) => {
-      if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+      if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
       state.dragDepth = 0;
-      el.dragOverlay.classList.add("hidden");
-      const zone = e.target.closest?.(".drag-zone");
-      const mode = zone?.dataset?.dropMode || "auto";
-      await ingestDropEvent(e, mode);
+      $("drop-overlay").classList.add("hidden");
+      const mode = e.target.closest?.(".drop-zone")?.dataset?.mode || "auto";
+      await handleDrop(e, mode);
     });
 
-    // Video Events
-    el.video.addEventListener("play", () => {
-      el.ctrlPlay.textContent = "⏸";
-      startCueLoop();
-      showControlsTemporarily();
-    });
-    el.video.addEventListener("pause", () => {
-      el.ctrlPlay.textContent = "▶";
-      stopCueLoop();
-      renderSubtitlesAtTime(el.video.currentTime || 0);
-      savePlaybackProgress(true);
-      showControlsTemporarily();
-    });
-    el.video.addEventListener("timeupdate", () => {
-      const cur = el.video.currentTime || 0;
-      const dur = el.video.duration || 0;
-      el.timeReadout.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
-      if (dur > 0) {
-        el.seekBar.value = String(Math.round((cur / dur) * 1000));
+    // Player & subtitle events
+    $("btn-prev-ep").onclick = () => state.playing?.prevEp && startPlay("episode", state.playing.key, state.playing.prevEp, state.playing.show);
+    $("btn-next-ep").onclick = () => state.playing?.nextEp && startPlay("episode", state.playing.key, state.playing.nextEp, state.playing.show);
+    $("video").onended = () => {
+      if ($("chk-autoplay").checked && state.playing?.nextEp) {
+        startPlay("episode", state.playing.key, state.playing.nextEp, state.playing.show);
       }
-      renderSubtitlesAtTime(cur);
-      savePlaybackProgress(false);
-    });
-    el.video.addEventListener("seeked", () => {
-      renderSubtitlesAtTime(el.video.currentTime || 0);
-    });
-    el.video.addEventListener("ended", () => {
-      savePlaybackProgress(true);
-      const ctx = state.currentMedia;
-      if (ctx && ctx.type === "episode" && ctx.nextEp) {
-        startUpNextCountdown(ctx.nextEp, ctx.show);
-      }
-    });
-    el.video.addEventListener("error", () => {
-      const ext = state.currentMedia?.item?.ext || "";
-      el.videoErrorMsg.textContent =
-        `Your browser could not decode this ${ext.toUpperCase() || "video"} file natively. ` +
-        "MP4/WebM (H.264/VP9 + AAC/Opus) play directly; some MKV/AVI files with AC-3, DTS, or HEVC tracks require browser codec support.";
-      el.videoErrorOverlay.classList.remove("hidden");
-    });
+    };
 
-    el.video.addEventListener("click", togglePlayPause);
-    el.video.addEventListener("dblclick", () => el.ctrlFullscreen.click());
-    el.videoContainer.addEventListener("mousemove", showControlsTemporarily);
-    el.btnErrorBack.addEventListener("click", () => el.btnBackToGrid.click());
-
-    el.btnUpNextPlay.addEventListener("click", () => {
-      const ctx = state.currentMedia;
-      cancelUpNext();
-      if (ctx?.nextEp) playEpisode(ctx.show, ctx.nextEp);
-    });
-    el.btnUpNextCancel.addEventListener("click", cancelUpNext);
-
-    // Control Buttons
-    el.ctrlPlay.addEventListener("click", togglePlayPause);
-    el.ctrlRew.addEventListener("click", () => seekRelative(-10));
-    el.ctrlFwd.addEventListener("click", () => seekRelative(10));
-    el.ctrlPrev.addEventListener("click", () => {
-      const ctx = state.currentMedia;
-      if (ctx?.prevEp) playEpisode(ctx.show, ctx.prevEp);
-    });
-    el.ctrlNext.addEventListener("click", () => {
-      const ctx = state.currentMedia;
-      if (ctx?.nextEp) playEpisode(ctx.show, ctx.nextEp);
-    });
-    el.btnNpPrev.addEventListener("click", () => el.ctrlPrev.click());
-    el.btnNpNext.addEventListener("click", () => el.ctrlNext.click());
-
-    el.seekBar.addEventListener("input", () => {
-      const dur = el.video.duration || 0;
-      if (!dur) return;
-      el.video.currentTime = (Number(el.seekBar.value) / 1000) * dur;
-      renderSubtitlesAtTime(el.video.currentTime);
-    });
-    el.seekBar.addEventListener("mousemove", (e) => {
-      const dur = el.video.duration || 0;
-      if (!dur) return;
-      const rect = el.seekBar.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      el.seekTooltip.textContent = formatTime(ratio * dur);
-      el.seekTooltip.style.left = `${ratio * 100}%`;
-      el.seekTooltip.classList.remove("hidden");
-    });
-    el.seekBar.addEventListener("mouseleave", () => el.seekTooltip.classList.add("hidden"));
-
-    el.ctrlMute.addEventListener("click", () => {
-      el.video.muted = !el.video.muted;
-      el.ctrlMute.textContent = el.video.muted || el.video.volume === 0 ? "🔇" : "🔊";
-    });
-    el.ctrlVolume.addEventListener("input", () => {
-      el.video.volume = Number(el.ctrlVolume.value);
-      el.video.muted = el.video.volume === 0;
-      el.ctrlMute.textContent = el.video.muted ? "🔇" : "🔊";
-    });
-
-    el.ctrlSpeed.addEventListener("click", () => {
-      state.speedIndex = (state.speedIndex + 1) % SPEED_STEPS.length;
-      const rate = SPEED_STEPS[state.speedIndex];
-      el.video.playbackRate = rate;
-      el.ctrlSpeed.textContent = `${rate}x`;
-    });
-
-    el.ctrlSubsToggle.addEventListener("click", toggleSubtitlesQuick);
-    el.ctrlSubsDrawer.addEventListener("click", () => togglePrefsDrawer());
-    el.btnToggleSubPanel.addEventListener("click", () => togglePrefsDrawer());
-    el.btnClosePrefs.addEventListener("click", () => togglePrefsDrawer(false));
-
-    el.ctrlPip.addEventListener("click", async () => {
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture().catch(() => {});
-      } else if (document.pictureInPictureEnabled) {
-        await el.video.requestPictureInPicture().catch(() => {});
-      }
-    });
-
-    el.ctrlFullscreen.addEventListener("click", async () => {
-      if (document.fullscreenElement === el.videoContainer) {
-        await document.exitFullscreen().catch(() => {});
-      } else {
-        await el.videoContainer.requestFullscreen().catch(() => {});
-      }
-    });
-
-    // Subtitle Preferences Controls
-    el.subTrackSelect.addEventListener("change", async () => {
-      const trackId = el.subTrackSelect.value;
-      await selectSubtitleTrack(trackId);
-      if (state.currentMedia) {
-        const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-        prefs.subtitles.enabled = Boolean(trackId);
-        el.prefSubEnabled.checked = prefs.subtitles.enabled;
-        // Also learn preferred language when user picks a track!
-        if (trackId && trackId !== "__custom__") {
-          const track = (state.currentMedia.item.subtitles || []).find((s) => s.id === trackId);
-          if (track) {
-            const suffix = track.is_forced ? ":forced" : track.is_sdh ? ":sdh" : "";
-            const langKey = `${track.language}${suffix}`;
-            prefs.subtitles.preferred_language = langKey;
-            prefs.subtitles.preferred_label_pattern = track.label;
-            populatePrefsPanel();
-          }
-        }
-        maybeAutoSavePrefs();
-      }
-    });
-
-    el.btnLoadExtSub.addEventListener("click", () => el.inputExtSub.click());
-    el.inputExtSub.addEventListener("change", async (e) => {
-      const file = (e.target.files || [])[0];
+    $("sel-track").onchange = (e) => loadTrackVtt(e.target.value);
+    $("btn-load-sub").onclick = () => $("input-sub").click();
+    $("input-sub").onchange = async (e) => {
+      const f = e.target.files[0];
       e.target.value = "";
-      if (!file) return;
-      try {
-        const buf = await file.arrayBuffer();
-        const parsed = await apiJson("/api/subtitles/parse", {
-          method: "POST",
-          body: JSON.stringify({ filename: file.name, content_base64: arrayBufferToBase64(buf) }),
-        });
-        state.customSubTrack = { id: "__custom__", label: file.name, cues: parsed.cues || [] };
-        populatePrefsPanel();
-        await selectSubtitleTrack("__custom__");
-        showToast(`Loaded "${file.name}" (${parsed.cue_count} cues).`, "success");
-      } catch (err) {
-        showToast(`Failed to parse subtitle: ${err.message}`, "error");
+      if (!f) return;
+      state.customSub = { name: f.name, base64: toBase64(await f.arrayBuffer()) };
+      const sel = $("sel-track");
+      if (![...sel.options].some((o) => o.value === "__custom__")) sel.add(new Option(`Loaded: ${f.name}`, "__custom__"));
+      sel.value = "__custom__";
+      await loadTrackVtt("__custom__");
+    };
+    $("chk-sub-enabled").onchange = (e) => {
+      if (!state.playing) return;
+      getPrefs(state.playing.key).subtitles.enabled = e.target.checked;
+      if (!e.target.checked) { $("sel-track").value = ""; loadTrackVtt(""); }
+    };
+    $("sel-lang").onchange = (e) => {
+      if (!state.playing) return;
+      getPrefs(state.playing.key).subtitles.language = e.target.value;
+    };
+    document.querySelectorAll("[data-delay]").forEach((btn) => {
+      btn.onclick = () => {
+        if (!state.playing) return;
+        const subs = getPrefs(state.playing.key).subtitles;
+        subs.delay = btn.dataset.delay === "reset" ? 0 : Math.round((subs.delay + Number(btn.dataset.delay)) * 10) / 10;
+        $("lbl-delay").textContent = `${subs.delay >= 0 ? "+" : ""}${subs.delay.toFixed(1)}s`;
+        if ($("sel-track").value) loadTrackVtt($("sel-track").value);
+      };
+    });
+    $("rng-size").oninput = (e) => {
+      if (!state.playing) return;
+      getPrefs(state.playing.key).subtitles.size = Number(e.target.value);
+      $("lbl-size").textContent = `${e.target.value}px`;
+      applySubtitleCss();
+    };
+    $("sel-color").onchange = (e) => {
+      if (!state.playing) return;
+      getPrefs(state.playing.key).subtitles.color = e.target.value;
+      applySubtitleCss();
+    };
+    $("sel-bg").onchange = (e) => {
+      if (!state.playing) return;
+      getPrefs(state.playing.key).subtitles.bg = e.target.value;
+      applySubtitleCss();
+    };
+    $("btn-save-prefs").onclick = savePrefsToShowFolder;
+    $("btn-bind-folder").onclick = async () => {
+      if (!state.playing) return;
+      const res = await api("/api/pick-folder", { mode: "bind" }).catch(() => null);
+      if (res && !res.cancelled && res.path) {
+        state.explicitDirs.set(state.playing.key, res.path);
+        await saveSessionToPython();
+        await savePrefsToShowFolder();
       }
-    });
-
-    el.prefSubEnabled.addEventListener("change", () => {
-      if (!state.currentMedia) return;
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.enabled = el.prefSubEnabled.checked;
-      applyShowPreferredSubtitle();
-      maybeAutoSavePrefs();
-    });
-
-    el.prefSubLang.addEventListener("change", () => {
-      if (!state.currentMedia) return;
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.preferred_language = el.prefSubLang.value;
-      prefs.subtitles.preferred_label_pattern = el.prefSubLang.selectedOptions[0]?.textContent || "";
-      if (prefs.subtitles.enabled) applyShowPreferredSubtitle();
-      maybeAutoSavePrefs();
-    });
-
-    for (const btn of document.querySelectorAll("[data-delay-delta], [data-delay-reset]")) {
-      btn.addEventListener("click", () => {
-        if (btn.dataset.delayReset) {
-          adjustSubtitleDelay(0, true);
-        } else {
-          adjustSubtitleDelay(Number(btn.dataset.delayDelta));
-        }
-      });
-    }
-
-    el.prefFontSize.addEventListener("input", () => {
-      if (!state.currentMedia) return;
-      const px = Number(el.prefFontSize.value);
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.style.font_size_px = px;
-      el.prefFontSizeVal.textContent = `${px}px`;
-      applySubtitleStyleToDOM();
-      maybeAutoSavePrefs();
-    });
-
-    el.prefFontFamily.addEventListener("change", () => {
-      if (!state.currentMedia) return;
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.style.font_family = el.prefFontFamily.value;
-      applySubtitleStyleToDOM();
-      maybeAutoSavePrefs();
-    });
-
-    for (const sw of el.prefColorSwatches.querySelectorAll(".swatch")) {
-      sw.addEventListener("click", () => {
-        if (!state.currentMedia) return;
-        const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-        prefs.subtitles.style.color = sw.dataset.color;
-        for (const s of el.prefColorSwatches.querySelectorAll(".swatch")) {
-          s.classList.toggle("active", s === sw);
-        }
-        applySubtitleStyleToDOM();
-        maybeAutoSavePrefs();
-      });
-    }
-
-    el.prefBgStyle.addEventListener("change", () => {
-      if (!state.currentMedia) return;
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.style.background = el.prefBgStyle.value;
-      applySubtitleStyleToDOM();
-      maybeAutoSavePrefs();
-    });
-
-    el.prefEdgeStyle.addEventListener("change", () => {
-      if (!state.currentMedia) return;
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.style.edge_style = el.prefEdgeStyle.value;
-      applySubtitleStyleToDOM();
-      maybeAutoSavePrefs();
-    });
-
-    el.prefBottomOffset.addEventListener("input", () => {
-      if (!state.currentMedia) return;
-      const pct = Number(el.prefBottomOffset.value);
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      prefs.subtitles.style.bottom_offset_pct = pct;
-      el.prefBottomOffsetVal.textContent = `${pct}%`;
-      applySubtitleStyleToDOM();
-      maybeAutoSavePrefs();
-    });
-
-    el.btnSavePrefsFolder.addEventListener("click", () => persistPreferences(true));
-
-    el.btnBindShowFolder.addEventListener("click", async () => {
-      if (!state.currentMedia) return;
-      try {
-        const res = await apiJson("/api/library/pick-folder", {
-          method: "POST",
-          body: JSON.stringify({ mode: "bind_show", show_key: state.currentMedia.prefsKey }),
-        });
-        if (!res.cancelled && res.picked_path) {
-          state.explicitDiskDirs.set(state.currentMedia.prefsKey, res.picked_path);
-          populatePrefsPanel();
-          await persistPreferences(true);
-        }
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-
-    el.btnDownloadPrefs.addEventListener("click", () => {
-      if (!state.currentMedia) return;
-      const prefs = getPrefsForKey(state.currentMedia.prefsKey);
-      const blob = new Blob([JSON.stringify(prefs, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = PREFS_FILENAME;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    });
-
-    // Keyboard shortcuts while in player view
-    window.addEventListener("keydown", (e) => {
-      if (state.view !== "player") return;
-      const tag = document.activeElement?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "select" || tag === "textarea") {
-        if (document.activeElement.type !== "range") return;
-      }
-
-      switch (e.key.toLowerCase()) {
-        case " ":
-        case "k":
-          e.preventDefault();
-          togglePlayPause();
-          break;
-        case "arrowleft":
-        case "j":
-          e.preventDefault();
-          seekRelative(e.key.toLowerCase() === "j" ? -10 : -5);
-          break;
-        case "arrowright":
-        case "l":
-          e.preventDefault();
-          seekRelative(e.key.toLowerCase() === "l" ? 10 : 5);
-          break;
-        case "f":
-          e.preventDefault();
-          el.ctrlFullscreen.click();
-          break;
-        case "m":
-          e.preventDefault();
-          el.ctrlMute.click();
-          break;
-        case "c":
-          e.preventDefault();
-          toggleSubtitlesQuick();
-          break;
-        case "[":
-          e.preventDefault();
-          adjustSubtitleDelay(-0.1);
-          break;
-        case "]":
-          e.preventDefault();
-          adjustSubtitleDelay(0.1);
-          break;
-        case "n":
-          if (state.currentMedia?.nextEp) {
-            e.preventDefault();
-            playEpisode(state.currentMedia.show, state.currentMedia.nextEp);
-          }
-          break;
-        case "p":
-          if (state.currentMedia?.prevEp) {
-            e.preventDefault();
-            playEpisode(state.currentMedia.show, state.currentMedia.prevEp);
-          }
-          break;
-      }
-    });
+    };
   }
 
-  // ---------- Bootstrap ----------
   async function init() {
     bindEvents();
+    await refreshDisk().catch(() => {});
 
-    // Load Python-linked library folders
-    try {
-      await refreshDiskLibrary();
-    } catch (_) {}
+    const session = state.diskLib.session || { roots: [], overrides: {}, explicit_dirs: {} };
+    for (const [k, v] of Object.entries(session.overrides || {})) state.overrides.set(k, v);
+    for (const [k, v] of Object.entries(session.explicit_dirs || {})) state.explicitDirs.set(k, v);
 
-    // Restore saved FileSystemDirectoryHandles from IndexedDB
-    const savedRoots = await loadHandlesFromIdb();
-    for (const saved of savedRoots) {
-      if (!saved.dirHandle) continue;
-      try {
-        const perm = await saved.dirHandle.queryPermission({ mode: "read" });
-        if (perm === "granted") {
-          const entries = await walkDirectoryHandle(saved.dirHandle, saved.rootId, saved.rootName, "", "auto", []);
-          state.browserRoots.push({
-            rootId: saved.rootId,
-            rootName: saved.rootName,
-            dirHandle: saved.dirHandle,
-            entries,
-            needsPermission: false,
-          });
-        } else {
-          state.browserRoots.push({
-            rootId: saved.rootId,
-            rootName: saved.rootName,
-            dirHandle: saved.dirHandle,
-            entries: [],
-            needsPermission: true,
-          });
+    const saved = await idbAll();
+    const seenIds = new Set();
+
+    for (const s of saved) {
+      if (s.dirHandle) {
+        const granted = (await s.dirHandle.queryPermission({ mode: "read" }).catch(() => "denied")) === "granted";
+        const entries = granted ? await walkDirHandle(s.dirHandle, s.rootId, s.rootName, "", "auto", []) : (s.entries || []);
+        if (!granted) entries.forEach((e) => state.files.set(e.id, { rootId: s.rootId, relPath: e.rel_path, needsPermission: true }));
+        const rec = { ...s, kind: "directory", entries, needsPermission: !granted, snapshotOnly: false };
+        state.browserRoots.push(rec);
+        if (granted) await idbSave(rec);
+        seenIds.add(s.rootId);
+      } else if (s.kind === "loose_handles" && s.fileHandles) {
+        let anyLocked = false;
+        for (const e of s.entries || []) {
+          const fh = s.fileHandles[e.id] || null;
+          const granted = fh && (await fh.queryPermission({ mode: "read" }).catch(() => "denied")) === "granted";
+          if (!granted) anyLocked = true;
+          state.files.set(e.id, { fileHandle: fh, rootId: s.rootId, needsPermission: Boolean(fh && !granted), snapshotOnly: !fh });
         }
-      } catch (_) {}
+        state.browserRoots.push({ ...s, needsPermission: anyLocked, snapshotOnly: false });
+        seenIds.add(s.rootId);
+      } else if (s.entries?.length) {
+        s.entries.forEach((e) => state.files.set(e.id, { rootId: s.rootId, snapshotOnly: true }));
+        state.browserRoots.push({ ...s, kind: "snapshot", needsPermission: false, snapshotOnly: true });
+        seenIds.add(s.rootId);
+      }
     }
 
-    await rebuildAndRender();
+    // Fallback: restore any dropped session roots remembered by Python (e.g. different port)
+    for (const r of session.roots || []) {
+      if (!r?.rootId || seenIds.has(r.rootId) || !r.entries?.length) continue;
+      r.entries.forEach((e) => state.files.set(e.id, { rootId: r.rootId, snapshotOnly: true }));
+      state.browserRoots.push({ ...r, dirHandle: null, fileHandles: null, needsPermission: false, snapshotOnly: true });
+    }
+
+    await rebuildLibrary();
   }
 
   init();
