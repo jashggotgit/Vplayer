@@ -1,190 +1,117 @@
-"""Simple unit and integration tests for VPlayer."""
+"""Unit and desktop UI tests for the simplified VPlayer app."""
 
-import base64
-import json
+import os
 import tempfile
-import threading
 import unittest
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
 
-from app import start_server
-from organizer import organize_files, to_webvtt
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-NO_PROXY = build_opener(ProxyHandler({}))
+from PySide6.QtWidgets import QApplication
 
-
-def _item(fid: str, root_id: str, root_name: str, rel_path: str, size: int = 500_000_000) -> dict:
-    return {
-        "id": fid,
-        "root_id": root_id,
-        "root_name": root_name,
-        "rel_path": rel_path,
-        "name": rel_path.rsplit("/", 1)[-1],
-        "size": size,
-    }
+from app import VPlayer
+from organizer import PREFS_FILE, load_json, parse_subtitles, scan_library
 
 
-class TestOrganizerAndSubtitles(unittest.TestCase):
-    def test_sorts_tv_shows_and_discrete_movies(self) -> None:
-        files = [
-            _item("v1", "r1", "Breaking Bad", "Season 1/Breaking.Bad.S01E10.720p.mp4"),
-            _item("v2", "r1", "Breaking Bad", "Season 1/Breaking.Bad.S01E02.720p.mp4"),
-            _item("s1", "r1", "Breaking Bad", "Season 1/Breaking.Bad.S01E02.720p.en.srt", size=20_000),
-            _item("s2", "r1", "Breaking Bad", "Season 1/Breaking.Bad.S01E02.720p.en.forced.srt", size=5_000),
-            _item("p1", "r1", "Breaking Bad", "vplayer_prefs.json", size=300),
-            _item("m1", "r2", "Parasite (2019)", "Parasite.2019.1080p.mp4"),
-            _item("ms", "r2", "Parasite (2019)", "Subs/2_English.srt", size=30_000),
-            _item("m2", "loose", "", "Blade.Runner.2049.1920x1080.x265.mkv"),
-        ]
-        res = organize_files(files)
+class TestVPlayer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication(["VPlayerTest"])
 
-        self.assertEqual(len(res["tv_shows"]), 1)
-        show = res["tv_shows"][0]
-        self.assertEqual(show["title"], "Breaking Bad")
-        eps = show["seasons"][0]["episodes"]
-        self.assertEqual([e["episode"] for e in eps], [2, 10])
-        self.assertFalse(eps[0]["subtitles"][0]["is_forced"])
-        self.assertIsNotNone(show["folder_refs"][0]["prefs_file"])
-
-        self.assertEqual(len(res["movies"]), 2)
-        movies = {m["title"]: m for m in res["movies"]}
-        self.assertIn("Blade Runner 2049", movies)
-        self.assertEqual(movies["Parasite"]["year"], 2019)
-        self.assertEqual(movies["Parasite"]["subtitles"][0]["label"], "English")
-
-    def test_container_folder_and_anime_episode_sorting(self) -> None:
-        files = [
-            _item("a1", "r0", "TV Shows", "Severance/Season 1/Severance.S01E01.mp4"),
-            _item("a2", "r0", "TV Shows", "Frieren/[SubsPlease] Frieren - 01 (1080p).mkv"),
-            _item("a3", "r0", "TV Shows", "Frieren/[SubsPlease] Frieren - 02 (1080p).mkv"),
-        ]
-        res = organize_files(files)
-        by_title = {s["title"]: s for s in res["tv_shows"]}
-        self.assertEqual(by_title["Severance"]["folder_refs"][0]["rel_dir"], "Severance")
-        self.assertEqual([e["episode"] for e in by_title["Frieren"]["seasons"][0]["episodes"]], [1, 2])
-
-    def test_srt_and_ass_to_webvtt(self) -> None:
-        srt = b"\xef\xbb\xbf1\r\n00:00:01,000 --> 00:00:03,000\r\n<i>Hello</i> <script>x</script>\r\n"
-        vtt = to_webvtt(srt, "ep.srt", delay_seconds=0.5)
-        self.assertTrue(vtt.startswith("WEBVTT"))
-        self.assertIn("00:00:01.500 --> 00:00:03.500", vtt)
-        self.assertIn("<i>Hello</i> &lt;script&gt;x&lt;/script&gt;", vtt)
-
-        ass = (
-            "[Events]\nFormat: Layer, Start, End, Style, Text\n"
-            "Dialogue: 0,0:00:02.00,0:00:04.00,Default,Hi, there\\NLine 2\n"
-            "Dialogue: 0,0:00:05.00,0:00:06.00,Draw,{\\p1}m 0 0{\\p0}\n"
-        ).encode("utf-8")
-        ass_vtt = to_webvtt(ass, "ep.ass")
-        self.assertIn("Hi, there\nLine 2", ass_vtt)
-        self.assertNotIn("m 0 0", ass_vtt)
-
-
-class TestServerAndPersistence(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.media = self.root / "media"
-        self.show_dir = self.media / "Severance"
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.tv_dir = self.root / "TV Shows"
+        self.show_dir = self.tv_dir / "Breaking Bad"
         self.season_dir = self.show_dir / "Season 1"
-        self.movie_dir = self.media / "Dune (2021)"
-        self.outside = self.root / "outside"
+        self.movie_dir = self.root / "Parasite (2019)"
         self.data_file = self.root / "vplayer_data.json"
 
         self.season_dir.mkdir(parents=True)
         self.movie_dir.mkdir(parents=True)
-        self.outside.mkdir(parents=True)
+        (self.movie_dir / "Subs").mkdir()
 
-        self.video_data = b"0123456789ABCDEF" * 32
-        (self.season_dir / "Severance.S01E01.mp4").write_bytes(self.video_data)
-        (self.season_dir / "Severance.S01E01.en.srt").write_text(
-            "1\n00:00:01,000 --> 00:00:02,000\nHello world\n", encoding="utf-8"
+        (self.season_dir / "Breaking.Bad.S01E10.720p.mp4").write_bytes(b"EP10" * 50)
+        (self.season_dir / "Breaking.Bad.S01E02.720p.mp4").write_bytes(b"EP02" * 50)
+        (self.season_dir / "Breaking.Bad.S01E02.720p.en.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:03,500\nSay my name.\n",
+            encoding="utf-8",
         )
-        (self.movie_dir / "Dune.2021.1080p.mp4").write_bytes(b"MOVIE" * 100)
-
-        self.server = start_server("127.0.0.1", 0, [str(self.media)], self.data_file)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
-        self._tmp.cleanup()
-
-    def _get_json(self, path: str, base: str | None = None) -> dict:
-        with NO_PROXY.open(f"{base or self.url}{path}") as r:
-            return json.loads(r.read().decode("utf-8"))
-
-    def _post_json(self, path: str, body: dict, base: str | None = None) -> dict:
-        req = Request(
-            f"{base or self.url}{path}",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        (self.movie_dir / "Parasite.2019.1080p.mp4").write_bytes(b"MOVIE" * 100)
+        (self.movie_dir / "Subs" / "2_English.srt").write_text(
+            "1\n00:00:02,000 --> 00:00:04,000\n<i>Respect.</i>\n",
+            encoding="utf-8",
         )
-        with NO_PROXY.open(req) as r:
-            return json.loads(r.read().decode("utf-8"))
 
-    def test_streaming_subtitles_and_saving_prefs_in_show_folder(self) -> None:
-        lib = self._get_json("/api/library")
-        show = lib["tv_shows"][0]
-        ep = show["seasons"][0]["episodes"][0]
-        sub_id = ep["subtitles"][0]["id"]
+    def tearDown(self):
+        self.tmp.cleanup()
 
-        # Range request (206) and invalid range (416)
-        req = Request(f"{self.url}/api/stream?id={ep['id']}", headers={"Range": "bytes=4-15"})
-        with NO_PROXY.open(req) as r:
-            self.assertEqual(r.status, 206)
-            self.assertEqual(r.read(), self.video_data[4:16])
-
-        with self.assertRaises(HTTPError) as err:
-            NO_PROXY.open(Request(f"{self.url}/api/stream?id={ep['id']}", headers={"Range": "bytes=99999-"}))
-        self.assertEqual(err.exception.code, 416)
-
-        # VTT endpoint
-        with NO_PROXY.open(f"{self.url}/api/subtitles.vtt?id={sub_id}") as r:
-            self.assertIn("Hello world", r.read().decode("utf-8"))
-
-        # Base64 subtitle endpoint
-        b64 = base64.b64encode(b"1\n00:00:01,000 --> 00:00:02,000\nSub\n").decode("ascii")
-        vtt_res = self._post_json("/api/subtitles.vtt", {"filename": "a.srt", "content_base64": b64})
-        self.assertIn("WEBVTT", vtt_res["vtt"])
-
-        # Save prefs inside TV show folder & reject outside folder
-        self._post_json("/api/prefs", {
-            "key": show["key"],
-            "prefs": {"subtitles": {"enabled": True, "language": "en"}},
-            "folder_refs": show["folder_refs"],
-            "explicit_dir": str(self.outside),
-        })
-        self.assertTrue((self.show_dir / "vplayer_prefs.json").exists())
-        self.assertFalse((self.outside / "vplayer_prefs.json").exists())
-
-    def test_restart_keeps_linked_folders_and_browser_session(self) -> None:
-        self._post_json("/api/session", {
-            "roots": [{"rootId": "b_1", "rootName": "Andor", "kind": "directory", "entries": [{"name": "S01E01.mp4"}]}],
-            "overrides": {"b_1/S01E01.mp4": "tv"},
-        })
-
-        # Stop server, then start a fresh server with the same data_file
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
-
-        self.server = start_server("127.0.0.1", 0, data_file=self.data_file)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-        lib = self._get_json("/api/library")
+    def test_scan_sorts_tv_shows_and_movies(self):
+        lib = scan_library([str(self.tv_dir), str(self.movie_dir)])
         self.assertEqual(len(lib["tv_shows"]), 1)
         self.assertEqual(len(lib["movies"]), 1)
-        self.assertEqual(lib["session"]["roots"][0]["rootName"], "Andor")
-        self.assertEqual(lib["session"]["overrides"]["b_1/S01E01.mp4"], "tv")
+
+        show = lib["tv_shows"][0]
+        self.assertEqual(show["title"], "Breaking Bad")
+        self.assertEqual(show["folders"], [str(self.show_dir.resolve())])
+        self.assertEqual([e["episode"] for e in show["seasons"][0]["episodes"]], [2, 10])
+        self.assertEqual(show["seasons"][0]["episodes"][0]["subtitles"][0]["language"], "english")
+
+        movie = lib["movies"][0]
+        self.assertEqual(movie["title"], "Parasite")
+        self.assertEqual(movie["year"], 2019)
+        self.assertEqual(movie["subtitles"][0]["label"], "English")
+
+    def test_parse_subtitles_and_binary_search(self):
+        srt = self.season_dir / "Breaking.Bad.S01E02.720p.en.srt"
+        self.assertEqual(parse_subtitles(srt), [(1.0, 3.5, "Say my name.")])
+
+        ass = self.season_dir / "test.ass"
+        ass.write_text(
+            "[Events]\nFormat: Layer, Start, End, Style, Text\n"
+            "Dialogue: 0,0:00:02.00,0:00:04.50,Default,{\\i1}Line 1{\\i0}\\NLine 2\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(parse_subtitles(ass), [(2.0, 4.5, "Line 1\nLine 2")])
+
+    def test_prefs_save_restart_and_reclassify(self):
+        win = VPlayer(self.data_file, [str(self.tv_dir), str(self.movie_dir)])
+        try:
+            show = win.library["tv_shows"][0]
+            ep = show["seasons"][0]["episodes"][0]
+            win.play_item(ep, show)
+            win.set_delay(0.3)
+            win.slider_size.setValue(28)
+            win.save_prefs()
+
+            # Check fast bisect lookup respects delay (+0.3s shifts 1.0..3.5 -> 1.3..3.8)
+            win.update_subtitle(1500)
+            self.assertEqual(win.view.current_text, "Say my name.")
+            win.update_subtitle(1100)
+            self.assertEqual(win.view.current_text, "")
+
+            prefs_path = self.show_dir / PREFS_FILE
+            self.assertTrue(prefs_path.is_file())
+            saved = load_json(prefs_path, {})
+            self.assertEqual(saved["delay"], 0.3)
+            self.assertEqual(saved["size"], 28)
+        finally:
+            win.close()
+
+        # Reopen window -> remembers folders, prefs, and supports movie -> TV reclassification
+        win2 = VPlayer(self.data_file)
+        try:
+            self.assertEqual(len(win2.library["tv_shows"]), 1)
+            self.assertEqual(len(win2.library["movies"]), 1)
+            self.assertEqual(win2.prefs_map["breaking bad"]["delay"], 0.3)
+            self.assertEqual(win2.prefs_map["breaking bad"]["size"], 28)
+
+            win2.movies_list.setCurrentRow(0)
+            win2.move_movie_to_tv()
+            self.assertEqual(len(win2.library["movies"]), 0)
+            self.assertEqual(len(win2.library["tv_shows"]), 2)
+        finally:
+            win2.close()
 
 
 if __name__ == "__main__":
