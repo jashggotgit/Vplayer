@@ -225,7 +225,7 @@ def _clean_ass_dialogue(raw_text: str) -> tuple[str, str]:
     """Convert ASS/SSA dialogue overrides to clean formatted cue text + alignment."""
     align = "bottom"
     # Skip ASS vector drawing commands (\p1 ... \p0)
-    if re.search(r"\{\\[^}]*\\p[1-9]\d*", raw_text):
+    if re.search(r"\{[^}]*\\p[1-9]\d*", raw_text):
         return "", align
 
     italic_open = False

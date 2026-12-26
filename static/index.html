@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VPlayer — Local Browser Theater</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">▶</div>
+        <div>
+          <div class="brand-name">VPlayer</div>
+          <div class="brand-sub">Local Browser Theater</div>
+        </div>
+      </div>
+
+      <nav class="nav-group" aria-label="Library sections">
+        <button class="nav-item active" data-section="tv" id="nav-tv">
+          <span class="nav-icon" aria-hidden="true">📺</span>
+          <span class="nav-label">TV Shows</span>
+          <span class="nav-badge" id="badge-tv">0</span>
+        </button>
+        <button class="nav-item" data-section="movies" id="nav-movies">
+          <span class="nav-icon" aria-hidden="true">🎬</span>
+          <span class="nav-label">Movies</span>
+          <span class="nav-badge" id="badge-movies">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-divider"></div>
+
+      <div class="sidebar-actions">
+        <button class="btn btn-primary btn-block" id="btn-pick-browser-folder" title="Choose a folder from your computer">
+          + Add Folder (Browser)
+        </button>
+        <button class="btn btn-secondary btn-block" id="btn-open-link-modal" title="Link a local folder path directly in Python">
+          Link Local Path (Python)
+        </button>
+        <button class="btn btn-ghost btn-block" id="btn-pick-files" title="Pick individual video or subtitle files">
+          Add Loose Files
+        </button>
+      </div>
+
+      <!-- Hidden file inputs for click-to-add fallback -->
+      <input type="file" id="input-folder" webkitdirectory directory multiple hidden />
+      <input type="file" id="input-files" accept=".mp4,.m4v,.mkv,.webm,.mov,.avi,.ogv,.ts,.m2ts,.srt,.vtt,.ass,.ssa,.sub" multiple hidden />
+      <input type="file" id="input-ext-sub" accept=".srt,.vtt,.ass,.ssa,.sub" hidden />
+
+      <div class="sidebar-footer">
+        <div id="linked-folders-list" class="linked-folders"></div>
+        <button class="btn btn-ghost btn-sm btn-block hidden" id="btn-reconnect-all">
+          Reconnect Folder Access
+        </button>
+        <button class="btn btn-ghost btn-sm btn-block danger-text hidden" id="btn-clear-dropped">
+          Clear Dropped Session
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn btn-ghost btn-sm hidden" id="btn-back-to-grid">← Back</button>
+          <h1 class="page-title" id="page-title">TV Shows</h1>
+          <span class="page-meta" id="page-meta"></span>
+        </div>
+
+        <div class="topbar-right">
+          <div class="search-wrap">
+            <input
+              type="search"
+              id="search-input"
+              class="search-input"
+              placeholder="Search shows, episodes, movies..."
+              aria-label="Search library"
+            />
+          </div>
+        </div>
+      </header>
+
+      <!-- Content Views -->
+      <div class="content-scroll">
+        <!-- Empty / Welcome Drop Zone -->
+        <section id="empty-state" class="empty-state">
+          <div class="drop-hero" id="drop-hero">
+            <div class="drop-hero-icon">📂</div>
+            <h2>Drag &amp; drop your TV show folders or movies here</h2>
+            <p>
+              Drop multiple downloaded folders at once — VPlayer automatically separates
+              <strong>TV Shows</strong> (sorted by Season &amp; Episode) from
+              <strong>Discrete Movies</strong>, matches external subtitles
+              (<code>.srt</code>, <code>.vtt</code>, <code>.ass</code>, <code>.ssa</code>, <code>.sub</code>),
+              and saves your subtitle preferences right inside each TV show folder.
+            </p>
+            <div class="drop-hero-actions">
+              <button class="btn btn-primary" id="hero-pick-folder">Choose Folder</button>
+              <button class="btn btn-secondary" id="hero-link-path">Link Folder via Python</button>
+            </div>
+            <div class="drop-hero-hints">
+              <span>Supports <code>S01E01</code>, <code>1x02</code>, anime <code>- 01</code>, <code>Subs/</code> folders, and standalone movies</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- TV Shows Grid -->
+        <section id="view-tv-grid" class="library-section hidden">
+          <div id="tv-grid" class="media-grid"></div>
+        </section>
+
+        <!-- TV Show Detail (Seasons + Episodes + Prefs Summary) -->
+        <section id="view-tv-detail" class="library-section hidden">
+          <div class="show-header-card" id="show-header-card"></div>
+          <div class="season-tabs" id="season-tabs" role="tablist"></div>
+          <div class="episode-list" id="episode-list"></div>
+        </section>
+
+        <!-- Discrete Movies Grid -->
+        <section id="view-movies-grid" class="library-section hidden">
+          <div id="movies-grid" class="media-grid"></div>
+        </section>
+
+        <!-- Theater Video Player View -->
+        <section id="view-player" class="player-section hidden">
+          <div class="player-layout" id="player-layout">
+            <div class="player-stage-col">
+              <!-- Player Wrapper (Fullscreen target so custom subtitles stay visible in fullscreen!) -->
+              <div class="video-container" id="video-container" tabindex="0">
+                <video id="video-element" playsinline preload="metadata"></video>
+
+                <!-- Custom Subtitle Overlay (Top & Bottom regions) -->
+                <div class="subtitle-layer subtitle-layer-top" id="subtitle-layer-top" aria-live="off"></div>
+                <div class="subtitle-layer subtitle-layer-bottom" id="subtitle-layer-bottom" aria-live="polite"></div>
+
+                <!-- Codec/Playback Error Overlay -->
+                <div class="video-error-overlay hidden" id="video-error-overlay">
+                  <div class="video-error-box">
+                    <div class="video-error-title">Playback format not supported by browser</div>
+                    <p id="video-error-msg"></p>
+                    <div class="video-error-actions">
+                      <button class="btn btn-secondary btn-sm" id="btn-error-back">Return to Library</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Up Next Autoplay Overlay -->
+                <div class="up-next-overlay hidden" id="up-next-overlay">
+                  <div class="up-next-label">Up Next in <span id="up-next-countdown">5</span>s</div>
+                  <div class="up-next-title" id="up-next-title"></div>
+                  <div class="up-next-actions">
+                    <button class="btn btn-primary btn-sm" id="btn-up-next-play">Play Now</button>
+                    <button class="btn btn-ghost btn-sm" id="btn-up-next-cancel">Cancel</button>
+                  </div>
+                </div>
+
+                <!-- Center Play Feedback Indicator -->
+                <div class="center-feedback hidden" id="center-feedback"></div>
+
+                <!-- Custom Controls Chrome -->
+                <div class="player-controls" id="player-controls">
+                  <div class="seek-row">
+                    <div class="seek-tooltip hidden" id="seek-tooltip">00:00</div>
+                    <input
+                      type="range"
+                      id="seek-bar"
+                      class="seek-bar"
+                      min="0"
+                      max="1000"
+                      step="1"
+                      value="0"
+                      aria-label="Seek timeline"
+                    />
+                  </div>
+
+                  <div class="controls-row">
+                    <div class="controls-left">
+                      <button class="ctrl-btn" id="ctrl-play" title="Play / Pause (Space)">▶</button>
+                      <button class="ctrl-btn hidden" id="ctrl-prev" title="Previous Episode (P)">⏮</button>
+                      <button class="ctrl-btn hidden" id="ctrl-next" title="Next Episode (N)">⏭</button>
+                      <button class="ctrl-btn ctrl-text" id="ctrl-rew" title="Rewind 10s (J / Left)">-10s</button>
+                      <button class="ctrl-btn ctrl-text" id="ctrl-fwd" title="Forward 10s (L / Right)">+10s</button>
+
+                      <div class="volume-wrap">
+                        <button class="ctrl-btn" id="ctrl-mute" title="Mute (M)">🔊</button>
+                        <input type="range" id="ctrl-volume" class="volume-slider" min="0" max="1" step="0.05" value="1" aria-label="Volume" />
+                      </div>
+
+                      <span class="time-readout" id="time-readout">00:00 / 00:00</span>
+                    </div>
+
+                    <div class="controls-right">
+                      <button class="ctrl-btn ctrl-text" id="ctrl-speed" title="Playback Speed">1.0x</button>
+                      <button class="ctrl-btn ctrl-pill" id="ctrl-subs-toggle" title="Toggle Subtitles (C)">CC</button>
+                      <button class="ctrl-btn ctrl-text" id="ctrl-subs-drawer" title="Subtitle Tracks & Preferences">
+                        Subtitles ⚙
+                      </button>
+                      <button class="ctrl-btn" id="ctrl-pip" title="Picture-in-Picture">⧉</button>
+                      <button class="ctrl-btn" id="ctrl-fullscreen" title="Fullscreen (F)">⛶</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Now Playing Header & Quick Episode Bar -->
+              <div class="now-playing-bar" id="now-playing-bar">
+                <div>
+                  <div class="np-kicker" id="np-kicker"></div>
+                  <h2 class="np-title" id="np-title"></h2>
+                </div>
+                <div class="np-actions">
+                  <button class="btn btn-secondary btn-sm" id="btn-toggle-sub-panel">Subtitle Preferences</button>
+                  <button class="btn btn-ghost btn-sm hidden" id="btn-np-prev">← Prev</button>
+                  <button class="btn btn-primary btn-sm hidden" id="btn-np-next">Next Episode →</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Subtitle Preferences & Episode Drawer -->
+            <aside class="prefs-panel hidden" id="prefs-panel">
+              <div class="prefs-panel-header">
+                <div>
+                  <h3 id="prefs-panel-title">Subtitle Preferences</h3>
+                  <div class="prefs-scope-badge" id="prefs-scope-badge"></div>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btn-close-prefs" aria-label="Close subtitle panel">✕</button>
+              </div>
+
+              <div class="prefs-panel-body">
+                <!-- Active Track Selector -->
+                <div class="pref-group">
+                  <label class="pref-label" for="sub-track-select">Current Track</label>
+                  <select id="sub-track-select" class="input-select"></select>
+                  <div class="pref-inline-actions">
+                    <button class="btn btn-ghost btn-sm" id="btn-load-ext-sub">+ Load .srt/.vtt/.ass file</button>
+                  </div>
+                </div>
+
+                <!-- Show-level Default Preferences -->
+                <div class="pref-group">
+                  <div class="pref-row-between">
+                    <label class="pref-label" for="pref-sub-enabled">Subtitles On by Default</label>
+                    <input type="checkbox" id="pref-sub-enabled" class="toggle-switch" />
+                  </div>
+                </div>
+
+                <div class="pref-group">
+                  <label class="pref-label" for="pref-sub-lang">Preferred Language / Rule</label>
+                  <select id="pref-sub-lang" class="input-select"></select>
+                  <span class="pref-hint">Automatically picks the matching subtitle file across every episode in this show.</span>
+                </div>
+
+                <div class="pref-group">
+                  <div class="pref-row-between">
+                    <label class="pref-label" for="pref-sub-delay">Sync Offset</label>
+                    <span class="pref-val" id="pref-sub-delay-val">0.0s</span>
+                  </div>
+                  <div class="nudge-row">
+                    <button class="btn btn-ghost btn-sm" data-delay-delta="-0.5">-0.5s</button>
+                    <button class="btn btn-ghost btn-sm" data-delay-delta="-0.1">-0.1s</button>
+                    <button class="btn btn-ghost btn-sm" data-delay-reset="1">0.0s</button>
+                    <button class="btn btn-ghost btn-sm" data-delay-delta="0.1">+0.1s</button>
+                    <button class="btn btn-ghost btn-sm" data-delay-delta="0.5">+0.5s</button>
+                  </div>
+                  <span class="pref-hint">Shortcuts: <code>[</code> earlier, <code>]</code> later</span>
+                </div>
+
+                <div class="pref-group">
+                  <div class="pref-row-between">
+                    <label class="pref-label" for="pref-font-size">Font Size</label>
+                    <span class="pref-val" id="pref-font-size-val">26px</span>
+                  </div>
+                  <input type="range" id="pref-font-size" min="14" max="48" step="1" value="26" />
+                </div>
+
+                <div class="pref-group">
+                  <label class="pref-label" for="pref-font-family">Font Style</label>
+                  <select id="pref-font-family" class="input-select">
+                    <option value="sans">Clean Sans-Serif</option>
+                    <option value="rounded">Soft Rounded</option>
+                    <option value="serif">Cinema Serif</option>
+                    <option value="mono">Monospace</option>
+                  </select>
+                </div>
+
+                <div class="pref-group">
+                  <label class="pref-label">Text Color</label>
+                  <div class="color-swatches" id="pref-color-swatches">
+                    <button class="swatch active" data-color="#ffffff" style="background:#ffffff" title="White"></button>
+                    <button class="swatch" data-color="#ffe066" style="background:#ffe066" title="Warm Yellow"></button>
+                    <button class="swatch" data-color="#7ce8ff" style="background:#7ce8ff" title="Cyan"></button>
+                    <button class="swatch" data-color="#d4d4d8" style="background:#d4d4d8" title="Soft Gray"></button>
+                  </div>
+                </div>
+
+                <div class="pref-group">
+                  <label class="pref-label" for="pref-bg-style">Background</label>
+                  <select id="pref-bg-style" class="input-select">
+                    <option value="pill">Dark Translucent Pill</option>
+                    <option value="box">Solid Cinema Box</option>
+                    <option value="none">None (Outline Only)</option>
+                  </select>
+                </div>
+
+                <div class="pref-group">
+                  <label class="pref-label" for="pref-edge-style">Text Edge</label>
+                  <select id="pref-edge-style" class="input-select">
+                    <option value="shadow">Soft Drop Shadow</option>
+                    <option value="outline">Crisp Black Outline</option>
+                    <option value="none">None</option>
+                  </select>
+                </div>
+
+                <div class="pref-group">
+                  <div class="pref-row-between">
+                    <label class="pref-label" for="pref-bottom-offset">Bottom Position</label>
+                    <span class="pref-val" id="pref-bottom-offset-val">8%</span>
+                  </div>
+                  <input type="range" id="pref-bottom-offset" min="2" max="25" step="1" value="8" />
+                </div>
+
+                <div class="pref-group">
+                  <div class="pref-row-between">
+                    <label class="pref-label" for="pref-auto-save">Auto-save when permission active</label>
+                    <input type="checkbox" id="pref-auto-save" class="toggle-switch" checked />
+                  </div>
+                </div>
+
+                <div class="prefs-save-box">
+                  <button class="btn btn-primary btn-block" id="btn-save-prefs-folder">
+                    Save Preferences to Folder
+                  </button>
+                  <div class="prefs-fallback-actions hidden" id="prefs-fallback-actions">
+                    <button class="btn btn-secondary btn-sm btn-block" id="btn-bind-show-folder">
+                      Link Show Folder via Python
+                    </button>
+                    <button class="btn btn-ghost btn-sm btn-block" id="btn-download-prefs">
+                      Download vplayer_prefs.json
+                    </button>
+                  </div>
+                  <div class="prefs-save-status" id="prefs-save-status"></div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Full-Window Drag & Drop Overlay -->
+    <div id="drag-overlay" class="drag-overlay hidden" aria-hidden="true">
+      <div class="drag-overlay-card">
+        <div class="drag-zone drag-zone-main" data-drop-mode="auto">
+          <div class="drag-icon">🎬 📺</div>
+          <div class="drag-title">Drop TV show folders or movies anywhere</div>
+          <div class="drag-sub">Auto-sorts shows by season &amp; episode and separates discrete movies</div>
+        </div>
+        <div class="drag-force-row">
+          <div class="drag-zone drag-zone-pill" data-drop-mode="tv">Drop here to force into TV Shows</div>
+          <div class="drag-zone drag-zone-pill" data-drop-mode="movie">Drop here to force into Movies</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Link Local Folder Modal -->
+    <div id="link-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="link-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="link-modal-title">Link Local Folder via Python</h3>
+          <button class="btn btn-ghost btn-sm" id="btn-close-link-modal">✕</button>
+        </div>
+        <p class="modal-desc">
+          Linking a folder path lets Python stream files directly over HTTP Range requests and write
+          <code>vplayer_prefs.json</code> directly inside each TV show folder without browser prompts.
+        </p>
+        <div class="modal-form">
+          <label class="pref-label" for="input-link-path">Folder Path</label>
+          <div class="input-row">
+            <input type="text" id="input-link-path" class="text-input" placeholder="e.g. D:\Downloads\TV Shows" />
+            <button class="btn btn-secondary" id="btn-native-browse">Browse...</button>
+          </div>
+          <div class="modal-error hidden" id="link-modal-error"></div>
+          <div class="modal-footer">
+            <button class="btn btn-ghost" id="btn-cancel-link-modal">Cancel</button>
+            <button class="btn btn-primary" id="btn-confirm-link-path">Link &amp; Scan Folder</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
